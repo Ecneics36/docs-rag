@@ -1,0 +1,123 @@
+"""Command line: serve the API, index files and folders, ask questions."""
+
+import argparse
+import sys
+from pathlib import Path
+
+from .api import build_service
+from .ollama import LLMError
+from .parsers import ParseError
+from .service import RagService
+from .store import StoreError
+
+
+def _ingest(service: RagService, paths: list[str]) -> int:
+    failures = 0
+    for raw in paths:
+        if raw.startswith(("http://", "https://")):
+            targets: list[Path | str] = [raw]
+        else:
+            path = Path(raw)
+            if not path.expanduser().exists():
+                print(f"failed     {raw}: no such file or folder", file=sys.stderr)
+                failures += 1
+                continue
+            targets = list(service.discover(path))
+            if not targets:
+                print(f"           {raw}: no supported documents found")
+        for target in targets:
+            try:
+                if isinstance(target, str):
+                    result = service.ingest_url(target)
+                else:
+                    result = service.ingest_file(target)
+                print(f"{result.status:<10} {result.source} ({result.chunks} chunks)")
+            except ParseError as exc:
+                print(f"failed     {target}: {exc}", file=sys.stderr)
+                failures += 1
+    return 1 if failures else 0
+
+
+def _ask(service: RagService, question: str, top_k: int | None) -> int:
+    hits, tokens = service.ask_stream(question, top_k)
+    for token in tokens:
+        print(token, end="", flush=True)
+    print()
+    if hits:
+        print("\nSources:")
+        for n, hit in enumerate(hits, start=1):
+            where = f" ({hit.location})" if hit.location else ""
+            print(f"  [{n}] {hit.source}{where}  score {hit.score:.2f}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="docs-rag", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    serve = sub.add_parser("serve", help="run the HTTP API")
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=8000)
+    serve.add_argument("--reload", action="store_true", help="restart on code changes")
+
+    ingest = sub.add_parser("ingest", help="index files, folders (recursively) or URLs")
+    ingest.add_argument("paths", nargs="+")
+
+    ask = sub.add_parser("ask", help="ask a question about the indexed documents")
+    ask.add_argument("question")
+    ask.add_argument("-k", "--top-k", type=int, default=None)
+
+    sub.add_parser("list", help="list indexed documents")
+
+    remove = sub.add_parser("remove", help="remove a document by id")
+    remove.add_argument("document_id", type=int)
+
+    sub.add_parser("reset", help="delete the whole index")
+
+    args = parser.parse_args(argv)
+
+    if args.command == "serve":
+        import uvicorn
+
+        uvicorn.run(
+            "docs_rag.api:app_factory",
+            factory=True,
+            host=args.host,
+            port=args.port,
+            reload=args.reload,
+        )
+        return 0
+
+    service = build_service()
+    try:
+        if args.command == "ingest":
+            return _ingest(service, args.paths)
+        if args.command == "ask":
+            return _ask(service, args.question, args.top_k)
+        if args.command == "list":
+            documents = service.store.list_documents()
+            for d in documents:
+                print(f"{d.id:>5}  {d.chunk_count:>5} chunks  {d.added_at}  {d.source}")
+            if not documents:
+                print("No documents indexed.")
+            return 0
+        if args.command == "remove":
+            if not service.store.delete_document(args.document_id):
+                print(f"No document with id {args.document_id}.", file=sys.stderr)
+                return 1
+            return 0
+        if args.command == "reset":
+            service.store.reset()
+            print("Index cleared.")
+            return 0
+    except (LLMError, StoreError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        service.store.close()
+        service.llm.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
