@@ -65,6 +65,22 @@ def test_index_survives_reopen(tmp_path):
     s.close()
 
 
+def test_search_sees_writes_from_another_process(tmp_path):
+    path = tmp_path / "index.sqlite3"
+    server, cli = Store(path), Store(path)
+    _put(server, "a", [[1, 0, 0]])
+    query = np.array([0, 1, 0], dtype=np.float32)
+    assert [h.source for h in server.search(query, 1)] == ["a"]  # warms the cache
+
+    _put(cli, "b", [[0, 1, 0]])
+    assert [h.source for h in server.search(query, 1)] == ["b"]
+
+    cli.delete_document(cli.get_by_source("b").id)
+    assert [h.source for h in server.search(query, 1)] == ["a"]
+    server.close()
+    cli.close()
+
+
 def test_refuses_to_mix_embedding_models(store):
     _put(store, "a", [[1, 0, 0]], model="m1")
     with pytest.raises(StoreError, match="m1"):

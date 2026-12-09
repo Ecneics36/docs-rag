@@ -82,6 +82,7 @@ class Store:
         self._conn.executescript(_SCHEMA)
         self._lock = threading.RLock()
         self._cache: tuple[list[int], np.ndarray] | None = None
+        self._cache_version = -1
 
     def close(self) -> None:
         with self._lock:
@@ -198,7 +199,11 @@ class Store:
     # -- search -----------------------------------------------------------
 
     def _matrix(self) -> tuple[list[int], np.ndarray]:
-        if self._cache is None:
+        # data_version moves when another connection commits, e.g. `docs-rag ingest`
+        # run from a terminal while the server is up.
+        version = self._conn.execute("PRAGMA data_version").fetchone()[0]
+        if self._cache is None or version != self._cache_version:
+            self._cache_version = version
             rows = self._conn.execute("SELECT id, embedding FROM chunks ORDER BY id").fetchall()
             ids = [r["id"] for r in rows]
             matrix = (
