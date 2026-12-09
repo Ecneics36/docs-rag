@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>docs-rag</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f7f6f3; --panel: #ffffff; --text: #1d1c1a; --muted: #6b6861;
+    --line: #dedbd3; --accent: #2f5d50; --accent-text: #ffffff; --error: #a33a2a;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #171716; --panel: #212120; --text: #ecebe7; --muted: #a09d95;
+      --line: #383733; --accent: #7fb8a4; --accent-text: #10201b; --error: #e08a7a;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  main { max-width: 760px; margin: 0 auto; padding: 40px 20px 80px; }
+  h1 { font-size: 1.35rem; margin: 0 0 4px; }
+  h2 { font-size: .8rem; text-transform: uppercase; letter-spacing: .06em; color: var(--muted);
+       margin: 28px 0 8px; font-weight: 600; }
+  .status { color: var(--muted); font-size: .9rem; margin: 0 0 24px; }
+  .status.bad { color: var(--error); }
+  form { display: flex; gap: 8px; }
+  textarea {
+    flex: 1; resize: vertical; min-height: 52px; padding: 12px 14px; font: inherit;
+    color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+  }
+  textarea:focus-visible, button:focus-visible, summary:focus-visible, .file:focus-within {
+    outline: 2px solid var(--accent); outline-offset: 2px;
+  }
+  button, .file {
+    font: inherit; font-weight: 600; padding: 0 18px; border-radius: 10px; cursor: pointer;
+    border: 1px solid var(--accent); background: var(--accent); color: var(--accent-text);
+  }
+  button:disabled { opacity: .55; cursor: default; }
+  .file { display: inline-flex; align-items: center; height: 36px; font-size: .9rem;
+          background: transparent; color: var(--accent); }
+  .file input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+  #answer {
+    white-space: pre-wrap; overflow-wrap: anywhere; background: var(--panel);
+    border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; min-height: 60px;
+  }
+  #answer.error { color: var(--error); }
+  #answer:empty::before { content: "…"; color: var(--muted); }
+  ol, ul { margin: 0; padding: 0; list-style: none; }
+  details { border: 1px solid var(--line); border-radius: 10px; background: var(--panel);
+            margin-bottom: 8px; }
+  summary { padding: 10px 14px; cursor: pointer; display: flex; gap: 10px; align-items: baseline; }
+  summary .n { color: var(--accent); font-weight: 700; }
+  summary .name { flex: 1; overflow-wrap: anywhere; }
+  summary .score, .docs li span { color: var(--muted); font-size: .85rem; white-space: nowrap; }
+  details p { margin: 0; padding: 0 14px 14px; white-space: pre-wrap; overflow-wrap: anywhere;
+              color: var(--muted); font-size: .92rem; }
+  .docs li { display: flex; justify-content: space-between; gap: 12px; padding: 7px 0;
+             border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+  .row { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
+  .note { color: var(--muted); font-size: .9rem; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Ask your documents</h1>
+  <p class="status" id="status">Checking…</p>
+
+  <form id="ask">
+    <textarea id="question" placeholder="Ask a question about your documents" required
+              aria-label="Question" autofocus></textarea>
+    <button id="send" type="submit">Ask</button>
+  </form>
+
+  <section id="result" hidden>
+    <h2>Answer</h2>
+    <div id="answer" aria-live="polite"></div>
+    <div id="sources-block" hidden>
+      <h2>Sources</h2>
+      <ol id="sources"></ol>
+    </div>
+  </section>
+
+  <h2>Documents</h2>
+  <ul class="docs" id="docs"></ul>
+  <div class="row">
+    <label class="file">Add files
+      <input type="file" id="files" multiple accept=".pdf,.docx,.md,.markdown,.txt,.html,.htm">
+    </label>
+    <span class="note" id="upload-note"></span>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+// All document-derived text is inserted with textContent, never as HTML.
+const el = (tag, text, cls) => {
+  const node = document.createElement(tag);
+  if (text != null) node.textContent = text;
+  if (cls) node.className = cls;
+  return node;
+};
+const baseName = (source) => source.split("/").pop() || source;
+
+async function errorText(response) {
+  try {
+    const body = await response.json();
+    if (typeof body.detail === "string") return body.detail;
+    if (Array.isArray(body.detail)) {
+      return body.detail.map((d) => d.error ? `${d.source}: ${d.error}` : d.msg).join("; ");
+    }
+  } catch {}
+  return `Request failed (${response.status})`;
+}
+
+async function refresh() {
+  const status = $("status");
+  try {
+    const health = await (await fetch("/health")).json();
+    const count = `${health.documents} document${health.documents === 1 ? "" : "s"} indexed`;
+    if (!health.ollama.reachable) {
+      status.textContent = `Ollama is not reachable. Start it with "ollama serve". ${count}.`;
+    } else if (health.ollama.missing_models.length) {
+      status.textContent = `Missing model: run "ollama pull ${health.ollama.missing_models[0]}". ${count}.`;
+    } else {
+      status.textContent = `${count}. Answers come from a local model and only from these documents.`;
+    }
+    status.classList.toggle("bad", health.status !== "ok");
+
+    const docs = await (await fetch("/documents")).json();
+    const list = $("docs");
+    list.replaceChildren(...docs.map((d) => {
+      const item = el("li", baseName(d.source));
+      item.title = d.source;
+      item.append(el("span", `${d.chunks} chunk${d.chunks === 1 ? "" : "s"}`));
+      return item;
+    }));
+    if (!docs.length) list.append(el("li", "Nothing indexed yet. Add files to get started.", "note"));
+  } catch {
+    status.textContent = "The server is not responding.";
+    status.classList.add("bad");
+  }
+}
+
+function showSources(sources) {
+  $("sources-block").hidden = !sources.length;
+  $("sources").replaceChildren(...sources.map((s) => {
+    const details = el("details");
+    const summary = el("summary");
+    summary.title = s.source;
+    summary.append(
+      el("span", `[${s.n}]`, "n"),
+      el("span", baseName(s.source) + (s.location ? ` · ${s.location}` : ""), "name"),
+      el("span", `match ${s.score.toFixed(2)}`, "score"),
+    );
+    details.append(summary, el("p", s.text));
+    return el("li").appendChild(details).parentNode;
+  }));
+}
+
+$("ask").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const question = $("question").value.trim();
+  if (!question) return;
+  const answer = $("answer");
+  const fail = (message) => { answer.textContent = message; answer.classList.add("error"); };
+  $("send").disabled = true;
+  $("result").hidden = false;
+  answer.textContent = "";
+  answer.classList.remove("error");
+  showSources([]);
+
+  try {
+    const response = await fetch("/ask", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ question, stream: true }),
+    });
+    if (!response.ok) return fail(await errorText(response));
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+      const lines = buffer.split("\n");
+      buffer = done ? "" : lines.pop();
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const message = JSON.parse(line);
+        if (message.type === "sources") showSources(message.sources);
+        else if (message.type === "token") answer.textContent += message.text;
+        else if (message.type === "error") fail(message.message);
+      }
+      if (done) break;
+    }
+  } catch {
+    fail("The connection to the server was lost.");
+  } finally {
+    $("send").disabled = false;
+  }
+});
+
+$("question").addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    $("ask").requestSubmit();
+  }
+});
+
+$("files").addEventListener("change", async (event) => {
+  const files = [...event.target.files];
+  if (!files.length) return;
+  const note = $("upload-note");
+  note.textContent = `Indexing ${files.length} file${files.length === 1 ? "" : "s"}…`;
+  const form = new FormData();
+  files.forEach((file) => form.append("files", file));
+  try {
+    const response = await fetch("/documents", { method: "POST", body: form });
+    if (!response.ok) {
+      note.textContent = await errorText(response);
+    } else {
+      const results = await response.json();
+      const failed = results.filter((r) => r.status === "failed");
+      note.textContent = failed.length
+        ? `${results.length - failed.length} indexed. Failed: ` +
+          failed.map((r) => `${r.source} (${r.error})`).join("; ")
+        : `${results.length} file${results.length === 1 ? "" : "s"} indexed.`;
+    }
+  } catch {
+    note.textContent = "Upload failed: the server is not responding.";
+  }
+  event.target.value = "";
+  refresh();
+});
+
+refresh();
+</script>
+</body>
+</html>

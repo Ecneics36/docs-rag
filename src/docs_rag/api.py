@@ -3,12 +3,12 @@
 import json
 from collections.abc import Iterator
 from contextlib import asynccontextmanager
-from pathlib import PurePath
+from pathlib import Path, PurePath
 from typing import Annotated
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .config import Settings
@@ -16,6 +16,8 @@ from .ollama import LLMError, OllamaClient
 from .parsers import ParseError
 from .service import RagService
 from .store import Hit, Store, StoreError
+
+_INDEX_HTML = Path(__file__).parent / "static" / "index.html"
 
 
 class DocumentOut(BaseModel):
@@ -107,6 +109,10 @@ def create_app(service: RagService | None = None) -> FastAPI:
     @app.exception_handler(StoreError)
     async def _store_error(_: Request, exc: StoreError):
         return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+    @app.get("/", include_in_schema=False)
+    def web_ui() -> FileResponse:
+        return FileResponse(_INDEX_HTML, media_type="text/html")
 
     @app.get("/health")
     def health(request: Request) -> dict:

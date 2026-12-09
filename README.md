@@ -33,7 +33,8 @@ and re-indexes changed ones:
 .venv/bin/docs-rag list
 ```
 
-Run the API (interactive docs at http://127.0.0.1:8000/docs):
+Run the server, then open http://127.0.0.1:8000 for the web UI (ask questions, see the
+cited passages, add files). Interactive API docs are at http://127.0.0.1:8000/docs.
 
 ```bash
 .venv/bin/docs-rag serve
@@ -41,6 +42,7 @@ Run the API (interactive docs at http://127.0.0.1:8000/docs):
 
 | Method | Path | Purpose |
 |---|---|---|
+| GET | `/` | Web UI |
 | GET | `/health` | Is Ollama reachable, are the models pulled, document count |
 | POST | `/documents` | Upload one or more files (multipart field `files`) |
 | POST | `/documents/url` | Fetch and index a web page: `{"url": "..."}` |

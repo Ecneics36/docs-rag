@@ -149,6 +149,13 @@ def test_changing_embedding_model_is_409(settings):
     store.close()
 
 
+def test_web_ui_is_served(client):
+    response = client.get("/")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/html")
+    assert "Ask your documents" in response.text
+
+
 def test_health_ok(client):
     assert client.get("/health").json() == {
         "status": "ok",
