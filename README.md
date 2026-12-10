@@ -8,13 +8,14 @@ everything runs on your machine through [Ollama](https://ollama.com) and no docu
 text leaves it. You can switch between chat models per question (see
 [Choosing a chat model](#choosing-a-chat-model)).
 
-<img src="docs/live-view.png" width="520"
-     alt="The web page while a question is answered: four timed steps, then a map of the library with one dot per passage colored by folder, the question placed on it and lines to the passages given to the model">
+<img src="docs/live-view.gif" width="600"
+     alt="Animation of a question being answered: the question is typed, four timed steps tick off, the question lands on a map of the library with one dot per passage colored by folder, lines run to the passages given to the model, and the cited answer streams in below">
 
-The page shows each answer being made: the steps with their timings, and a map of the
-library where the question lands next to the passages it matched (here on a small
-sample library). See [Watching an answer being made](#watching-an-answer-being-made)
-and [How it works](#how-it-works).
+The page shows each answer being made: the steps with their timings, a map of the
+library where the question lands next to the passages it matched, then the answer
+with its sources (recorded on a small sample library with a local Llama 3.2). See
+[Watching an answer being made](#watching-an-answer-being-made) and
+[How it works](#how-it-works).
 
 ## Setup
 
