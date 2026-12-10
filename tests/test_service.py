@@ -34,15 +34,16 @@ def test_ingest_folder_then_reingest(service: RagService, tmp_path: Path):
     assert service.search("blue blood", 1)[0].text.endswith("blue blood.")
 
 
-def test_embedding_prefixes_are_applied(settings, llm, tmp_path):
+def test_embedding_prefixes_are_applied(settings, embedder, chats, tmp_path):
+    from conftest import make_registry
     from docs_rag.store import Store
 
     prefixed = settings.model_copy(
         update={"embed_document_prefix": "doc: ", "embed_query_prefix": "query: "}
     )
     store = Store(tmp_path / "p.sqlite3")
-    service = RagService(prefixed, store, llm)
+    service = RagService(prefixed, store, embedder, make_registry(chats))
     service.ingest("a.txt", b"hello world")
     service.search("hello")
-    assert llm.embedded == ["doc: hello world", "query: hello"]
+    assert embedder.embedded == ["doc: hello world", "query: hello"]
     store.close()

@@ -1,4 +1,4 @@
-"""Client for a local Ollama server: embeddings and chat."""
+"""Client for an Ollama server: embeddings, chat, and model status."""
 
 import json
 from collections.abc import Iterator
@@ -11,30 +11,30 @@ Message = dict[str, str]
 
 
 class LLMError(RuntimeError):
-    """The model backend is unreachable or refused the request."""
+    """A model backend is unreachable, misconfigured, or refused the request."""
 
 
-class LLM(Protocol):
-    """What the RAG service needs from a model backend."""
+class Embedder(Protocol):
+    """What the RAG service needs to turn text into vectors."""
 
     embed_model: str
 
     def embed(self, texts: list[str]) -> np.ndarray: ...
 
-    def chat(self, messages: list[Message]) -> str: ...
+    def status(self, models: list[str]) -> dict: ...
 
-    def chat_stream(self, messages: list[Message]) -> Iterator[str]: ...
-
-    def status(self) -> dict: ...
+    def close(self) -> None: ...
 
 
 class OllamaClient:
     _EMBED_BATCH = 32
 
-    def __init__(self, base_url: str, chat_model: str, embed_model: str, timeout_s: float = 300):
+    def __init__(
+        self, base_url: str, embed_model: str, timeout_s: float = 300, num_ctx: int = 8192
+    ):
         self.base_url = base_url.rstrip("/")
-        self.chat_model = chat_model
         self.embed_model = embed_model
+        self.num_ctx = num_ctx
         self._http = httpx.Client(base_url=self.base_url, timeout=timeout_s)
 
     def close(self) -> None:
@@ -46,7 +46,13 @@ class OllamaClient:
                 return LLMError(
                     f"Ollama does not have the model '{model}'. Run: ollama pull {model}"
                 )
-            return LLMError(f"Ollama returned HTTP {exc.response.status_code}: {exc.response.text}")
+            if exc.response.status_code == 401:
+                return LLMError(
+                    f"Ollama is not signed in for the cloud model '{model}'. Run: ollama signin"
+                )
+            return LLMError(
+                f"Ollama returned HTTP {exc.response.status_code}: {exc.response.text[:300]}"
+            )
         if isinstance(exc, httpx.TimeoutException):
             return LLMError(f"Ollama at {self.base_url} timed out")
         return LLMError(f"Cannot reach Ollama at {self.base_url}. Is it running? ({exc})")
@@ -70,26 +76,63 @@ class OllamaClient:
             vectors.extend(embeddings)
         return np.asarray(vectors, dtype=np.float32)
 
-    def _chat_body(self, messages: list[Message], stream: bool) -> dict:
+    @staticmethod
+    def _same_model(a: str, b: str) -> bool:
+        return a == b or f"{a}:latest" == b or a == f"{b}:latest"
+
+    def unload_others(self, keep: str, candidates: list[str]) -> list[str]:
+        """Unload any of `candidates` that is in memory, except `keep`.
+
+        Ollama keeps a model loaded for minutes after use. Switching between large
+        chat models would otherwise hold several in memory at once and push the
+        machine into swap. Best effort: a failure here never blocks the question.
+        """
+        unloaded: list[str] = []
+        try:
+            response = self._http.get("/api/ps", timeout=5)
+            response.raise_for_status()
+            loaded = [m.get("name", "") for m in response.json().get("models", [])]
+            for name in loaded:
+                if self._same_model(name, keep):
+                    continue
+                if any(self._same_model(name, c) for c in candidates):
+                    self._http.post(
+                        "/api/generate", json={"model": name, "keep_alive": 0}, timeout=30
+                    ).raise_for_status()
+                    unloaded.append(name)
+        except httpx.HTTPError:
+            pass
+        return unloaded
+
+    def _chat_body(self, model: str, messages: list[Message], stream: bool, think: bool) -> dict:
         return {
-            "model": self.chat_model,
+            "model": model,
             "messages": messages,
             "stream": stream,
-            "options": {"temperature": 0.2},
+            # Reasoning models think by default; the hidden reasoning can take minutes
+            # for an answer that is a lookup in the excerpts.
+            "think": think,
+            # A context sized for the prompt (a handful of excerpts), not the server's
+            # default, which can cost several GB of memory per loaded model.
+            "options": {"temperature": 0.2, "num_ctx": self.num_ctx},
         }
 
-    def chat(self, messages: list[Message]) -> str:
+    def chat(self, model: str, messages: list[Message], think: bool = False) -> str:
         try:
-            response = self._http.post("/api/chat", json=self._chat_body(messages, stream=False))
+            response = self._http.post(
+                "/api/chat", json=self._chat_body(model, messages, False, think)
+            )
             response.raise_for_status()
         except httpx.HTTPError as exc:
-            raise self._fail(exc, self.chat_model) from exc
+            raise self._fail(exc, model) from exc
         return response.json()["message"]["content"]
 
-    def chat_stream(self, messages: list[Message]) -> Iterator[str]:
+    def chat_stream(
+        self, model: str, messages: list[Message], think: bool = False
+    ) -> Iterator[str]:
         try:
             with self._http.stream(
-                "POST", "/api/chat", json=self._chat_body(messages, stream=True)
+                "POST", "/api/chat", json=self._chat_body(model, messages, True, think)
             ) as response:
                 if response.is_error:
                     response.read()
@@ -104,10 +147,10 @@ class OllamaClient:
                     if text:
                         yield text
         except httpx.HTTPError as exc:
-            raise self._fail(exc, self.chat_model) from exc
+            raise self._fail(exc, model) from exc
 
-    def status(self) -> dict:
-        """Whether Ollama is reachable and which of the two configured models are missing."""
+    def status(self, models: list[str]) -> dict:
+        """Whether Ollama is reachable and which of `models` are not pulled."""
         try:
             response = self._http.get("/api/tags", timeout=5)
             response.raise_for_status()
@@ -118,5 +161,4 @@ class OllamaClient:
         def has(model: str) -> bool:
             return model in installed or (":" not in model and f"{model}:latest" in installed)
 
-        missing = [m for m in (self.chat_model, self.embed_model) if not has(m)]
-        return {"reachable": True, "missing_models": missing}
+        return {"reachable": True, "missing_models": [m for m in models if not has(m)]}

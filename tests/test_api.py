@@ -3,7 +3,7 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
-from conftest import FakeLLM
+from conftest import HOSTED_KEY_ENV, FakeChat, FakeEmbedder, make_registry
 from docs_rag.api import create_app
 from docs_rag.ollama import LLMError
 from docs_rag.service import NO_DOCUMENTS_ANSWER, RagService
@@ -28,7 +28,7 @@ def _upload(client, files: dict[str, bytes]):
     return client.post("/documents", files=[("files", (n, d)) for n, d in files.items()])
 
 
-def test_upload_search_and_ask(client, llm):
+def test_upload_search_and_ask(client, chats):
     files = {
         **DOCS,
         "volcano.pdf": make_pdf(["Nothing relevant.", "Volcanoes erupt molten magma."]),
@@ -57,17 +57,18 @@ def test_upload_search_and_ask(client, llm):
     assert answer["answer"] == "The answer is 42 [1]."
     assert answer["sources"][0]["source"] == "tides.md"
     assert len(answer["sources"]) == 3  # settings.top_k
-    prompt = llm.chat_calls[-1][-1]["content"]
+    assert answer["model"] == "small"
+    prompt = chats["small"].calls[-1][-1]["content"]
     assert "[1] tides.md" in prompt and "gravitational pull" in prompt
     assert "Question: What causes tides?" in prompt
 
 
-def test_reupload_is_unchanged_then_updated(client, llm):
+def test_reupload_is_unchanged_then_updated(client, embedder):
     assert _upload(client, {"a.txt": b"first version"}).json()[0]["status"] == "added"
-    embedded = len(llm.embedded)
+    embedded = len(embedder.embedded)
 
     assert _upload(client, {"a.txt": b"first version"}).json()[0]["status"] == "unchanged"
-    assert len(llm.embedded) == embedded  # no re-embedding for an unchanged file
+    assert len(embedder.embedded) == embedded  # no re-embedding for an unchanged file
 
     assert _upload(client, {"a.txt": b"second version zebra"}).json()[0]["status"] == "updated"
     documents = client.get("/documents").json()
@@ -99,10 +100,10 @@ def test_delete(client):
     assert client.get("/documents").json() == []
 
 
-def test_ask_with_empty_index_does_not_call_the_model(client, llm):
+def test_ask_with_empty_index_does_not_call_the_model(client, chats, embedder):
     body = client.post("/ask", json={"question": "anything?"}).json()
-    assert body == {"answer": NO_DOCUMENTS_ANSWER, "sources": []}
-    assert llm.chat_calls == [] and llm.embedded == []
+    assert body == {"answer": NO_DOCUMENTS_ANSWER, "model": "small", "sources": []}
+    assert chats["small"].calls == [] and embedder.embedded == []
     assert client.post("/search", json={"query": "anything"}).json() == []
 
 
@@ -123,15 +124,16 @@ def test_validation(client):
 
 
 def test_ollama_down_is_503_and_health_reports_it(settings, tmp_path):
-    class DownLLM(FakeLLM):
+    class Down(FakeEmbedder):
         def embed(self, texts):
             raise LLMError("Cannot reach Ollama at http://localhost:11434. Is it running?")
 
-        def status(self):
+        def status(self, models):
             return {"reachable": False, "error": "down", "missing_models": []}
 
     store = Store(settings.db_path)
-    with TestClient(create_app(RagService(settings, store, DownLLM()))) as client:
+    models = make_registry({"small": FakeChat()})
+    with TestClient(create_app(RagService(settings, store, Down(), models))) as client:
         response = _upload(client, {"a.txt": b"hello"})
         assert response.status_code == 503
         assert "Is it running?" in response.json()["detail"]
@@ -141,12 +143,66 @@ def test_ollama_down_is_503_and_health_reports_it(settings, tmp_path):
 
 def test_changing_embedding_model_is_409(settings):
     store = Store(settings.db_path)
-    with TestClient(create_app(RagService(settings, store, FakeLLM("model-a")))) as client:
+    models = make_registry({"small": FakeChat()})
+    with TestClient(
+        create_app(RagService(settings, store, FakeEmbedder("model-a"), models))
+    ) as client:
         _upload(client, {"a.txt": b"hello"})
-    with TestClient(create_app(RagService(settings, store, FakeLLM("model-b")))) as client:
+    with TestClient(
+        create_app(RagService(settings, store, FakeEmbedder("model-b"), models))
+    ) as client:
         assert client.post("/search", json={"query": "hello"}).status_code == 409
         assert _upload(client, {"b.txt": b"world"}).status_code == 409
     store.close()
+
+
+def test_models_are_listed_with_where_excerpts_go(client, monkeypatch):
+    monkeypatch.delenv(HOSTED_KEY_ENV, raising=False)
+    assert client.get("/models").json() == [
+        {
+            "id": "small",
+            "label": "Small",
+            "default": True,
+            "destination": None,
+            "unavailable_reason": None,
+        },
+        {
+            "id": "hosted",
+            "label": "Hosted",
+            "default": False,
+            "destination": "api.example.com",
+            "unavailable_reason": f"Set {HOSTED_KEY_ENV} in .env to use this model",
+        },
+    ]
+    monkeypatch.setenv(HOSTED_KEY_ENV, "k")
+    assert client.get("/models").json()[1]["unavailable_reason"] is None
+
+
+def test_ask_with_a_chosen_model(client, chats):
+    _upload(client, DOCS)
+    body = client.post("/ask", json={"question": "tides?", "model": "hosted"}).json()
+    assert (body["answer"], body["model"]) == ("Hosted says 42 [1].", "hosted")
+    assert len(chats["hosted"].calls) == 1 and chats["small"].calls == []
+
+    response = client.post("/ask", json={"question": "tides?", "model": "hosted", "stream": True})
+    events = [json.loads(line) for line in response.text.splitlines()]
+    assert events[0]["model"] == "hosted"
+    assert "".join(e["text"] for e in events if e["type"] == "token") == "Hosted says 42 [1]."
+
+
+def test_unknown_model_is_rejected_before_any_work(client, chats, embedder):
+    _upload(client, DOCS)
+    embedded = len(embedder.embedded)
+    for stream in (False, True):
+        response = client.post("/ask", json={"question": "x", "model": "nope", "stream": stream})
+        assert response.status_code == 422
+        assert "small, hosted" in response.json()["detail"]
+    assert len(embedder.embedded) == embedded
+
+
+def test_health_checks_embedding_and_local_default_model(client, embedder):
+    client.get("/health")
+    assert embedder.status_models == ["fake-embed", "small"]
 
 
 def test_web_ui_is_served(client):

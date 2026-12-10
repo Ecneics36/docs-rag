@@ -1,0 +1,39 @@
+# Chat models you can switch between (web UI dropdown, `docs-rag ask -m <id>`, or
+# "model" in POST /ask). RAG_CHAT_MODEL picks the default by id.
+#
+# Everything listed here runs on this machine. To add another local model, pull it
+# (`ollama pull <tag>`) and add a block:
+#
+#   [[model]]
+#   id = "gemma4"              # what you type after -m
+#   label = "Gemma 4 26B"      # what the dropdown shows
+#   provider = "ollama"
+#   model = "gemma4:26b"       # the Ollama tag
+#   think = true               # optional: let a reasoning model think first. Off by
+#                              # default, because it can add minutes per answer.
+#
+# Two kinds of entry are NOT local, and the app labels them "hosted" because they
+# receive your question and the retrieved excerpts of your documents:
+#   - an Ollama tag ending in ":cloud" (Ollama forwards it to ollama.com);
+#   - provider = "openai" with a base_url that is not on this machine. That provider
+#     speaks the OpenAI-compatible API and takes base_url, model, and api_key_env (the
+#     NAME of the variable holding the key; the key itself goes in .env). Pointed at
+#     localhost (LM Studio, llama.cpp) it is local too.
+
+[[model]]
+id = "llama3.2"
+label = "Llama 3.2 3B"
+provider = "ollama"
+model = "llama3.2"
+
+[[model]]
+id = "gemma4"
+label = "Gemma 4 12B"
+provider = "ollama"
+model = "gemma4:12b"
+
+[[model]]
+id = "qwen3.8"
+label = "Qwen 3.8 27B"
+provider = "ollama"
+model = "qwen3.8"

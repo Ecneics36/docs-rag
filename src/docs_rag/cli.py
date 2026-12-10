@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 from .api import build_service
+from .models import ModelsFileError, UnknownModel
 from .ollama import LLMError
 from .parsers import ParseError
 from .service import RagService
@@ -38,8 +39,10 @@ def _ingest(service: RagService, paths: list[str]) -> int:
     return 1 if failures else 0
 
 
-def _ask(service: RagService, question: str, top_k: int | None) -> int:
-    hits, tokens = service.ask_stream(question, top_k)
+def _ask(service: RagService, question: str, top_k: int | None, model: str | None) -> int:
+    spec, hits, tokens = service.ask_stream(question, top_k, model)
+    if spec.destination:
+        print(f"[{spec.label or spec.id}: excerpts are sent to {spec.destination}]\n")
     for token in tokens:
         print(token, end="", flush=True)
     print()
@@ -66,6 +69,9 @@ def main(argv: list[str] | None = None) -> int:
     ask = sub.add_parser("ask", help="ask a question about the indexed documents")
     ask.add_argument("question")
     ask.add_argument("-k", "--top-k", type=int, default=None)
+    ask.add_argument("-m", "--model", default=None, help="chat model id (see `docs-rag models`)")
+
+    sub.add_parser("models", help="list the chat models you can switch between")
 
     sub.add_parser("list", help="list indexed documents")
 
@@ -88,12 +94,23 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    service = build_service()
+    try:
+        service = build_service()
+    except ModelsFileError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     try:
         if args.command == "ingest":
             return _ingest(service, args.paths)
         if args.command == "ask":
-            return _ask(service, args.question, args.top_k)
+            return _ask(service, args.question, args.top_k, args.model)
+        if args.command == "models":
+            for m in service.models.describe():
+                where = f"hosted at {m['destination']}" if m["destination"] else "local"
+                note = f"  ({m['unavailable_reason']})" if m["unavailable_reason"] else ""
+                mark = "*" if m["default"] else " "
+                print(f"{mark} {m['id']:<16} {m['label']:<18} {where}{note}")
+            return 0
         if args.command == "list":
             documents = service.store.list_documents()
             for d in documents:
@@ -110,12 +127,11 @@ def main(argv: list[str] | None = None) -> int:
             service.store.reset()
             print("Index cleared.")
             return 0
-    except (LLMError, StoreError) as exc:
+    except (LLMError, StoreError, UnknownModel) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     finally:
-        service.store.close()
-        service.llm.close()
+        service.close()
     return 0
 
 

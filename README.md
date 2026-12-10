@@ -1,8 +1,10 @@
 # docs-rag
 
 Ask questions about your own documents. A FastAPI service that indexes PDF, Word,
-Markdown, text and HTML files and answers from them with citations. Everything runs
-on your machine through [Ollama](https://ollama.com): no document text leaves it.
+Markdown, text and HTML files and answers from them with citations. By default
+everything runs on your machine through [Ollama](https://ollama.com) and no document
+text leaves it. You can switch between chat models per question (see
+[Choosing a chat model](#choosing-a-chat-model)).
 
 ## Setup
 
@@ -43,13 +45,14 @@ cited passages, add files). Interactive API docs are at http://127.0.0.1:8000/do
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/` | Web UI |
+| GET | `/models` | Chat models you can switch between |
 | GET | `/health` | Is Ollama reachable, are the models pulled, document count |
 | POST | `/documents` | Upload one or more files (multipart field `files`) |
 | POST | `/documents/url` | Fetch and index a web page: `{"url": "..."}` |
 | GET | `/documents` | List indexed documents |
 | DELETE | `/documents/{id}` | Remove a document |
 | POST | `/search` | Retrieval only: `{"query": "...", "top_k": 5}` |
-| POST | `/ask` | Answer with sources: `{"question": "...", "stream": false}` |
+| POST | `/ask` | Answer with sources: `{"question": "...", "model": null, "stream": false}` |
 
 ```bash
 curl -F files=@report.pdf -F files=@notes.md http://127.0.0.1:8000/documents
@@ -60,13 +63,37 @@ curl -s http://127.0.0.1:8000/ask -H 'content-type: application/json' \
 With `"stream": true`, `/ask` returns newline-delimited JSON: a `sources` event, then
 `token` events, then `done`.
 
+## Choosing a chat model
+
+`models.toml` lists the chat models you can switch between: in the web UI's Model
+dropdown, with `docs-rag ask -m <id> "..."`, or with `"model": "<id>"` in `POST /ask`.
+`docs-rag models` shows them. `RAG_CHAT_MODEL` sets the default.
+
+The shipped list is local-only. Embeddings and the index always stay local, whatever
+the chat model.
+
+A model is "hosted" when it is not reached on this machine: an Ollama tag ending in
+`:cloud`, or an OpenAI-compatible API on another host. **A hosted model receives your
+question and the retrieved excerpts of your documents.** The app works this out from
+`models.toml`, labels such models, and names the receiving host in the UI and CLI
+before you ask.
+
+To add a model, add a `[[model]]` block:
+
+- Any Ollama model, for example a larger local one: `provider = "ollama"`,
+  `model = "<ollama tag>"`, then `ollama pull` it.
+- Any OpenAI-compatible API, including local servers such as LM Studio or llama.cpp:
+  `provider = "openai"`, `base_url`, `model`, and `api_key_env` naming the variable
+  that holds the key. Keys go in `.env`, never in `models.toml`.
+
 ## Configuration
 
 Set `RAG_*` environment variables or copy `.env.example` to `.env`. The ones you are
 most likely to change:
 
-- `RAG_CHAT_MODEL` (default `llama3.2`): any Ollama chat model. A larger one gives
-  better answers if your machine can run it.
+- `RAG_CHAT_MODEL` (default `llama3.2`): the default chat model, as an id from
+  `models.toml` or any Ollama model name. A larger local one gives better answers if
+  your machine can run it.
 - `RAG_EMBED_MODEL` (default `nomic-embed-text`). The index is tied to the embedding
   model that built it; after changing it run `docs-rag reset` and ingest again. If the
   new model does not use nomic's task prefixes, set `RAG_EMBED_DOCUMENT_PREFIX` and
@@ -80,7 +107,7 @@ most likely to change:
 `chunking.py` packs paragraphs into overlapping chunks → `ollama.py` embeds them →
 `store.py` keeps text and unit-normalised vectors in SQLite and searches by exact
 cosine similarity → `service.py` puts the top chunks into a prompt that tells the model
-to answer only from them and cite `[n]`.
+to answer only from them and cite `[n]` → `models.py` sends it to the chosen chat model.
 
 ## Limits
 

@@ -6,18 +6,20 @@ import numpy as np
 import pytest
 
 from docs_rag.config import Settings
+from docs_rag.models import ModelRegistry, ModelSpec
 from docs_rag.service import RagService
 from docs_rag.store import Store
 
+HOSTED_KEY_ENV = "DOCS_RAG_TEST_HOSTED_KEY"
 
-class FakeLLM:
-    """Deterministic stand-in for Ollama: bag-of-words embeddings, canned chat."""
+
+class FakeEmbedder:
+    """Deterministic stand-in for Ollama embeddings: hashed bag of words."""
 
     DIM = 256
 
     def __init__(self, embed_model: str = "fake-embed"):
         self.embed_model = embed_model
-        self.chat_calls: list[list[dict]] = []
         self.embedded: list[str] = []
 
     def embed(self, texts: list[str]) -> np.ndarray:
@@ -28,16 +30,50 @@ class FakeLLM:
                 out[row, int(hashlib.md5(word.encode()).hexdigest(), 16) % self.DIM] += 1
         return out
 
+    def status(self, models: list[str]) -> dict:
+        self.status_models = models
+        return {"reachable": True, "missing_models": []}
+
+    def close(self) -> None:
+        pass
+
+
+class FakeChat:
+    def __init__(self, reply: str = "The answer is 42 [1]."):
+        self.reply = reply
+        self.calls: list[list[dict]] = []
+
     def chat(self, messages: list[dict]) -> str:
-        self.chat_calls.append(messages)
-        return "The answer is 42 [1]."
+        self.calls.append(messages)
+        return self.reply
 
     def chat_stream(self, messages: list[dict]) -> Iterator[str]:
-        self.chat_calls.append(messages)
-        yield from ["The answer ", "is 42 [1]."]
+        self.calls.append(messages)
+        half = len(self.reply) // 2
+        yield from [self.reply[:half], self.reply[half:]]
 
-    def status(self) -> dict:
-        return {"reachable": True, "missing_models": []}
+
+SPECS = [
+    ModelSpec(
+        id="small",
+        label="Small",
+        provider="ollama",
+        model="small",
+        base_url="http://localhost:11434",
+    ),
+    ModelSpec(
+        id="hosted",
+        label="Hosted",
+        provider="openai",
+        model="big",
+        base_url="https://api.example.com/v1",
+        api_key_env=HOSTED_KEY_ENV,
+    ),
+]
+
+
+def make_registry(chats: dict[str, FakeChat]) -> ModelRegistry:
+    return ModelRegistry(SPECS, "small", lambda spec: chats[spec.id])
 
 
 @pytest.fixture
@@ -55,12 +91,17 @@ def settings(tmp_path) -> Settings:
 
 
 @pytest.fixture
-def llm() -> FakeLLM:
-    return FakeLLM()
+def embedder() -> FakeEmbedder:
+    return FakeEmbedder()
 
 
 @pytest.fixture
-def service(settings, llm) -> Iterator[RagService]:
+def chats() -> dict[str, FakeChat]:
+    return {"small": FakeChat(), "hosted": FakeChat("Hosted says 42 [1].")}
+
+
+@pytest.fixture
+def service(settings, embedder, chats) -> Iterator[RagService]:
     store = Store(settings.db_path)
-    yield RagService(settings, store, llm)
+    yield RagService(settings, store, embedder, make_registry(chats))
     store.close()

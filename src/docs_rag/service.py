@@ -10,7 +10,8 @@ import httpx
 
 from .chunking import chunk_text
 from .config import Settings
-from .ollama import LLM, Message
+from .models import ModelRegistry, ModelSpec
+from .ollama import Embedder, Message
 from .parsers import ParseError, is_supported, parse, suffix_for_content_type
 from .store import ChunkInput, Hit, Store
 
@@ -37,20 +38,29 @@ class IngestResult:
 class Answer:
     answer: str
     sources: list[Hit]
+    model: ModelSpec
 
 
 class RagService:
-    def __init__(self, settings: Settings, store: Store, llm: LLM):
+    def __init__(
+        self, settings: Settings, store: Store, embedder: Embedder, models: ModelRegistry
+    ):
         self.settings = settings
         self.store = store
-        self.llm = llm
+        self.embedder = embedder
+        self.models = models
+
+    def close(self) -> None:
+        self.store.close()
+        self.embedder.close()
+        self.models.close()
 
     # -- ingestion --------------------------------------------------------
 
     def ingest(self, source: str, data: bytes, suffix: str | None = None) -> IngestResult:
         """Index one document. Re-ingesting an unchanged source is a no-op; a changed
         one replaces the earlier version."""
-        self.store.check_model(self.llm.embed_model)
+        self.store.check_model(self.embedder.embed_model)
         digest = hashlib.sha256(data).hexdigest()
         existing = self.store.get_by_source(source)
         if existing and existing.sha256 == digest:
@@ -67,9 +77,9 @@ class RagService:
             raise ParseError("no extractable text")
 
         prefix = self.settings.embed_document_prefix
-        embeddings = self.llm.embed([prefix + c.text for c in chunks])
+        embeddings = self.embedder.embed([prefix + c.text for c in chunks])
         document, replaced = self.store.put_document(
-            source, digest, chunks, embeddings, self.llm.embed_model
+            source, digest, chunks, embeddings, self.embedder.embed_model
         )
         return IngestResult(
             source, "updated" if replaced else "added", document.id, document.chunk_count
@@ -115,8 +125,8 @@ class RagService:
     def search(self, query: str, top_k: int | None = None) -> list[Hit]:
         if not self.store.list_documents():
             return []
-        self.store.check_model(self.llm.embed_model)
-        vector = self.llm.embed([self.settings.embed_query_prefix + query])[0]
+        self.store.check_model(self.embedder.embed_model)
+        vector = self.embedder.embed([self.settings.embed_query_prefix + query])[0]
         return self.store.search(vector, top_k or self.settings.top_k)
 
     @staticmethod
@@ -130,17 +140,28 @@ class RagService:
             {"role": "user", "content": f"Excerpts:\n\n{excerpts}\n\nQuestion: {question}"},
         ]
 
-    def ask(self, question: str, top_k: int | None = None) -> Answer:
+    def ask(self, question: str, top_k: int | None = None, model: str | None = None) -> Answer:
+        spec, backend = self.models.get(model)  # before retrieval: a bad model id fails fast
         hits = self.search(question, top_k)
         if not hits:
-            return Answer(NO_DOCUMENTS_ANSWER, [])
-        return Answer(self.llm.chat(self._messages(question, hits)), hits)
+            return Answer(NO_DOCUMENTS_ANSWER, [], spec)
+        return Answer(backend.chat(self._messages(question, hits)), hits, spec)
 
     def ask_stream(
-        self, question: str, top_k: int | None = None
-    ) -> tuple[list[Hit], Iterator[str]]:
+        self, question: str, top_k: int | None = None, model: str | None = None
+    ) -> tuple[ModelSpec, list[Hit], Iterator[str]]:
         """Retrieve first (so retrieval errors surface before any output), then stream."""
+        spec, backend = self.models.get(model)
         hits = self.search(question, top_k)
         if not hits:
-            return [], iter([NO_DOCUMENTS_ANSWER])
-        return hits, self.llm.chat_stream(self._messages(question, hits))
+            return spec, [], iter([NO_DOCUMENTS_ANSWER])
+        return spec, hits, backend.chat_stream(self._messages(question, hits))
+
+    def health(self) -> dict:
+        """Ollama's state for what always runs on it: embeddings, and the default
+        chat model when that one is local."""
+        needed = [self.embedder.embed_model]
+        default = self.models.spec()
+        if default.provider == "ollama" and not default.is_ollama_cloud:
+            needed.append(default.model)
+        return self.embedder.status(needed)

@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .config import Settings
+from .models import UnknownModel, build_registry
 from .ollama import LLMError, OllamaClient
 from .parsers import ParseError
 from .service import RagService
@@ -47,6 +48,7 @@ class QueryIn(BaseModel):
 class AskIn(BaseModel):
     question: str = Field(min_length=1, max_length=4000)
     top_k: int | None = Field(default=None, ge=1, le=50)
+    model: str | None = Field(default=None, max_length=200)  # an id from GET /models
     stream: bool = False
 
 
@@ -59,8 +61,18 @@ class SourceOut(BaseModel):
     text: str
 
 
+class ModelOut(BaseModel):
+    id: str
+    label: str
+    default: bool
+    # Outside host that receives the question and excerpts; null when the model is local.
+    destination: str | None
+    unavailable_reason: str | None
+
+
 class AnswerOut(BaseModel):
     answer: str
+    model: str
     sources: list[SourceOut]
 
 
@@ -80,10 +92,13 @@ def _sources(hits: list[Hit]) -> list[SourceOut]:
 
 def build_service(settings: Settings | None = None) -> RagService:
     settings = settings or Settings()
-    llm = OllamaClient(
-        settings.ollama_url, settings.chat_model, settings.embed_model, settings.request_timeout_s
+    ollama = OllamaClient(
+        settings.ollama_url, settings.embed_model, settings.request_timeout_s, settings.num_ctx
     )
-    return RagService(settings, Store(settings.db_path), llm)
+    models = build_registry(
+        settings.models_file, settings.chat_model, ollama, settings.request_timeout_s
+    )
+    return RagService(settings, Store(settings.db_path), ollama, models)
 
 
 def create_app(service: RagService | None = None) -> FastAPI:
@@ -94,8 +109,7 @@ def create_app(service: RagService | None = None) -> FastAPI:
         app.state.service = service or build_service()
         yield
         if service is None:
-            app.state.service.store.close()
-            app.state.service.llm.close()
+            app.state.service.close()
 
     app = FastAPI(title="docs-rag", version="0.1.0", lifespan=lifespan)
 
@@ -105,6 +119,10 @@ def create_app(service: RagService | None = None) -> FastAPI:
     @app.exception_handler(LLMError)
     async def _llm_error(_: Request, exc: LLMError):
         return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+    @app.exception_handler(UnknownModel)
+    async def _unknown_model(_: Request, exc: UnknownModel):
+        return JSONResponse(status_code=422, content={"detail": str(exc)})
 
     @app.exception_handler(StoreError)
     async def _store_error(_: Request, exc: StoreError):
@@ -117,13 +135,18 @@ def create_app(service: RagService | None = None) -> FastAPI:
     @app.get("/health")
     def health(request: Request) -> dict:
         service = svc(request)
-        ollama = service.llm.status()
+        ollama = service.health()
         ok = ollama["reachable"] and not ollama["missing_models"]
         return {
             "status": "ok" if ok else "degraded",
             "ollama": ollama,
             "documents": len(service.store.list_documents()),
         }
+
+    @app.get("/models", response_model=list[ModelOut])
+    def list_models(request: Request):
+        """The chat models a question can be answered with."""
+        return svc(request).models.describe()
 
     @app.get("/documents", response_model=list[DocumentOut])
     def list_documents(request: Request):
@@ -194,14 +217,16 @@ def create_app(service: RagService | None = None) -> FastAPI:
         """
         service = svc(request)
         if not body.stream:
-            answer = service.ask(body.question, body.top_k)
-            return AnswerOut(answer=answer.answer, sources=_sources(answer.sources))
+            answer = service.ask(body.question, body.top_k, body.model)
+            return AnswerOut(
+                answer=answer.answer, model=answer.model.id, sources=_sources(answer.sources)
+            )
 
-        hits, tokens = service.ask_stream(body.question, body.top_k)
+        spec, hits, tokens = service.ask_stream(body.question, body.top_k, body.model)
 
         def events() -> Iterator[str]:
             sources = [s.model_dump() for s in _sources(hits)]
-            yield json.dumps({"type": "sources", "sources": sources}) + "\n"
+            yield json.dumps({"type": "sources", "model": spec.id, "sources": sources}) + "\n"
             try:
                 for token in tokens:
                     yield json.dumps({"type": "token", "text": token}) + "\n"
