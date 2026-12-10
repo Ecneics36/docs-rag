@@ -92,7 +92,9 @@ in it is decorative: every element is driven by an event from the server.
 - **Steps with timings**: reading the question (embedding it), searching the library,
   checking whether it is a question about the files, writing the answer.
 - **A map of your library**: every indexed passage is a dot, placed so that passages
-  about similar things sit close together. Your question lands on the map and lines
+  about similar things sit close together. Dots are colored by top-level folder: the
+  six largest folders get a color each and the rest share gray. Point at a folder
+  under the map to pick it out, or click to keep it picked out. Your question lands on the map and lines
   run to the passages that were handed to the model. The map is the embeddings
   flattened from hundreds of dimensions to two (their two principal components), so
   it shows neighbourhoods, not exact distances; the match scores stay exact.

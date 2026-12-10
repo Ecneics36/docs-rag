@@ -83,14 +83,24 @@
   .step small { display: block; color: var(--muted); margin-top: 3px; min-height: 2.6em;
                 line-height: 1.3; }
   @keyframes pulse { 50% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 30%, transparent); } }
+  /* The map is wider than the text column: it takes up to 1100px of the window. */
   .map-wrap { position: relative; margin-top: 8px; background: var(--panel);
-              border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
-  #map { display: block; width: 100%; height: 280px; }
+              border: 1px solid var(--line); border-radius: 10px; overflow: hidden;
+              --wide: min(1100px, 100vw - 40px); margin-inline: calc((100% - var(--wide)) / 2); }
+  #map { display: block; width: 100%; height: clamp(320px, 62vh, 600px); }
+  .folders { display: flex; flex-wrap: wrap; gap: 4px 6px; padding: 8px 10px;
+             border-top: 1px solid var(--line); }
+  .folders button { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px;
+                    font-size: .8rem; font-weight: 500; color: var(--text); background: transparent;
+                    border: 1px solid transparent; border-radius: 999px; }
+  .folders button:hover, .folders button[aria-pressed="true"] { border-color: var(--line);
+                                                                background: var(--bg); }
+  .folders i { width: 10px; height: 10px; border-radius: 50%; flex: none; }
+  .folders small { color: var(--muted); font-variant-numeric: tabular-nums; }
   .legend { display: flex; flex-wrap: wrap; gap: 4px 16px; padding: 8px 12px; font-size: .8rem;
             color: var(--muted); border-top: 1px solid var(--line); }
   .legend i { display: inline-block; width: 9px; height: 9px; border-radius: 50%;
               margin-right: 6px; vertical-align: -1px; }
-  .legend .passage i { background: var(--muted); opacity: .5; width: 5px; height: 5px; }
   .legend .q i { background: transparent; border: 2px solid var(--text); }
   .legend .src i { background: var(--accent); }
   #tip { position: absolute; pointer-events: none; background: var(--text); color: var(--bg);
@@ -144,8 +154,9 @@
       <canvas id="map" role="img"
               aria-label="Map of your library: every indexed passage as a dot, with your question and the passages it matched"></canvas>
       <div id="tip" hidden></div>
+      <div class="folders" id="folders" role="group" aria-label="Folders. Point at one to pick it out on the map, click to keep it picked out"></div>
       <div class="legend">
-        <span class="passage"><i></i>Each dot is a passage; similar topics sit close together</span>
+        <span>Each dot is a passage, colored by folder; similar topics sit close together</span>
         <span class="q"><i></i>Your question</span>
         <span class="src"><i></i>Passages given to the model</span>
       </div>
@@ -306,13 +317,106 @@ function showStep(message) {
   }
 }
 
-const map = { points: [], groups: [], question: null, sources: [], started: 0, frame: 0, busy: false };
+const map = { points: [], groups: [], question: null, sources: [], started: 0, frame: 0, busy: false,
+              folders: [], slot: [], hover: null, pinned: null, layer: null, layerKey: "" };
+
+// Folder colors: the same six hues in both themes, each stepped for its background.
+// Every pair stays distinguishable for colorblind readers (checked with the dataviz
+// palette validator, all pairs, on both panel colors). The largest folders get a color
+// each, in this order; the rest share the muted gray.
+const FOLDER_COLORS = {
+  light: ["#398ad6", "#ce871b", "#c35f92", "#8dbc58", "#6741ca", "#ba022f"],
+  dark: ["#1e8fee", "#ce871b", "#a14174", "#4d7800", "#6b50c2", "#ed4857"],
+};
+const darkTheme = matchMedia("(prefers-color-scheme: dark)");
+const OTHER = FOLDER_COLORS.light.length;  // the slot shared by the remaining folders
 
 async function loadMap() {
   try {
     const data = await (await fetch("/map")).json();
     map.points = data.points; map.groups = data.groups;
-  } catch { map.points = []; }
+  } catch { map.points = []; map.groups = []; }
+  const counts = map.groups.map(() => 0);
+  for (const point of map.points) counts[point[2]] += 1;
+  const bySize = [...counts.keys()].sort((a, b) => counts[b] - counts[a]);
+  // One folder past the last color still gets named; two or more become "Other folders".
+  const named = bySize.length <= OTHER + 1 ? bySize : bySize.slice(0, OTHER);
+  const rest = bySize.slice(named.length);
+  map.slot = map.groups.map((_, group) => {
+    const rank = named.indexOf(group);
+    return rank < 0 ? OTHER : rank;
+  });
+  map.folders = named.map((group, rank) => ({ slot: rank, name: map.groups[group], count: counts[group] }));
+  if (rest.length) {
+    map.folders.push({ slot: OTHER, name: `${rest.length} other folders`,
+                       count: rest.reduce((sum, group) => sum + counts[group], 0) });
+  }
+  map.hover = map.pinned = null; map.layerKey = "";
+  drawFolders();
+}
+
+function folderColor(slot) {
+  const colors = FOLDER_COLORS[darkTheme.matches ? "dark" : "light"];
+  return colors[slot] || getComputedStyle(document.documentElement).getPropertyValue("--muted").trim();
+}
+
+function picked() { return map.hover ?? map.pinned; }
+
+function pick(change) {
+  Object.assign(map, change);
+  for (const button of $("folders").children) {
+    button.setAttribute("aria-pressed", String(Number(button.dataset.slot) === map.pinned));
+  }
+  if (!$("map-wrap").hidden) drawMap(performance.now());
+}
+
+function drawFolders() {
+  $("folders").replaceChildren(...map.folders.map((folder) => {
+    const button = document.createElement("button"), swatch = document.createElement("i");
+    const count = document.createElement("small");
+    button.type = "button"; button.dataset.slot = folder.slot;
+    button.setAttribute("aria-pressed", "false");
+    swatch.style.background = folderColor(folder.slot);
+    count.textContent = folder.count.toLocaleString();
+    button.append(swatch, folder.name, count);
+    button.addEventListener("mouseenter", () => pick({ hover: folder.slot }));
+    button.addEventListener("mouseleave", () => pick({ hover: null }));
+    button.addEventListener("focus", () => pick({ hover: folder.slot }));
+    button.addEventListener("blur", () => pick({ hover: null }));
+    button.addEventListener("click", () => pick({ pinned: map.pinned === folder.slot ? null : folder.slot }));
+    return button;
+  }));
+}
+
+// The passages only change when the library, the size, the theme or the picked folder
+// does, so they are painted once onto their own layer and copied in on every frame.
+function passageLayer(width, height, ratio, at) {
+  const only = picked();
+  const key = [width, height, ratio, darkTheme.matches, only, map.points.length, at([0, 0]), at([1, 1])].join();
+  if (map.layer && map.layerKey === key) return map.layer;
+  const layer = map.layer || document.createElement("canvas");
+  layer.width = Math.round(width * ratio); layer.height = Math.round(height * ratio);
+  const ctx = layer.getContext("2d");
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  const dense = map.points.length > 3000, radius = dense ? 1.7 : 2.5;
+  const bySlot = Array.from({ length: OTHER + 1 }, () => []);
+  for (const point of map.points) bySlot[map.slot[point[2]]].push(point);
+  // Gray first, then largest folder to smallest, so small folders are not buried; a
+  // picked folder goes on top of everything else, which fades back.
+  const order = [OTHER, ...Array(OTHER).keys()].filter((slot) => slot !== only);
+  if (only !== null) order.push(only);
+  for (const slot of order) {
+    ctx.fillStyle = folderColor(slot);
+    ctx.globalAlpha = only === null ? (dense ? 0.6 : 0.8) : slot === only ? 0.9 : 0.1;
+    ctx.beginPath();
+    for (const point of bySlot[slot]) {
+      const [x, y] = at(point);
+      ctx.moveTo(x + radius, y); ctx.arc(x, y, radius, 0, 7);
+    }
+    ctx.fill();
+  }
+  map.layerKey = key;
+  return (map.layer = layer);
 }
 
 function mapGeometry() {
@@ -339,14 +443,7 @@ function drawMap(now) {
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
   ctx.clearRect(0, 0, width, height);
 
-  ctx.fillStyle = ink("--muted");
-  ctx.globalAlpha = map.points.length > 3000 ? 0.3 : 0.5;
-  const dot = map.points.length > 3000 ? 2 : 3;
-  for (const point of map.points) {
-    const [x, y] = at(point);
-    ctx.fillRect(x - dot / 2, y - dot / 2, dot, dot);
-  }
-  ctx.globalAlpha = 1;
+  ctx.drawImage(passageLayer(width, height, ratio, at), 0, 0, width, height);
   if (!map.question) return;
 
   // Lines grow from the question to each matched passage, in rank order.
@@ -429,6 +526,9 @@ $("map").addEventListener("mousemove", (event) => {
 });
 $("map").addEventListener("mouseleave", () => { $("tip").hidden = true; });
 addEventListener("resize", () => { if (!$("map-wrap").hidden) drawMap(performance.now()); });
+darkTheme.addEventListener("change", () => {
+  drawFolders(); pick({});
+});
 
 const live = { tokens: 0, first: 0, thinkingStart: 0 };
 
