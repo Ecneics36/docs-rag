@@ -108,14 +108,90 @@ def test_ask_with_empty_index_does_not_call_the_model(client, chats, embedder):
     assert client.post("/search", json={"query": "anything"}).json() == []
 
 
-def test_ask_stream(client):
-    _upload(client, DOCS)
-    response = client.post("/ask", json={"question": "tides?", "stream": True})
+def _stream(client, **body) -> list[dict]:
+    response = client.post("/ask", json={"stream": True, **body})
     assert response.headers["content-type"].startswith("application/x-ndjson")
-    events = [json.loads(line) for line in response.text.splitlines()]
-    assert [e["type"] for e in events] == ["sources", "token", "token", "done"]
-    assert "".join(e["text"] for e in events if e["type"] == "token") == "The answer is 42 [1]."
-    assert events[0]["sources"][0]["n"] == 1
+    return [json.loads(line) for line in response.text.splitlines()]
+
+
+def test_ask_stream_reports_each_stage_then_the_answer(client):
+    _upload(client, DOCS)
+    events = _stream(client, question="tides?")
+    assert [(e["type"], e.get("step"), e.get("state")) for e in events] == [
+        ("step", "embed", "start"),
+        ("step", "embed", "done"),
+        ("step", "search", "start"),
+        ("step", "search", "done"),
+        ("step", "plan", "start"),
+        ("step", "plan", "done"),
+        ("sources", None, None),
+        ("step", "generate", "start"),
+        ("token", None, None),
+        ("token", None, None),
+        ("stats", None, None),
+        ("step", "generate", "done"),
+        ("done", None, None),
+    ]
+    done = {e["step"]: e for e in events if e.get("state") == "done"}
+    assert all(isinstance(e["ms"], int) and e["ms"] >= 0 for e in done.values())
+    assert done["search"]["detail"] == "Compared it with 3 passages from 3 files"
+    assert done["plan"]["detail"] == "Not a question about the files themselves"
+    tokens = [e for e in events if e["type"] == "token"]
+    assert "".join(e["text"] for e in tokens) == "The answer is 42 [1]."
+    assert [e["p"] for e in tokens] == [0.9, 0.25]
+    assert events[10] == {"type": "stats", "prompt_tokens": 100, "output_tokens": 2}
+
+    context = events[6]
+    assert context["sources"][0]["n"] == 1
+    assert len(context["map"]["question"]) == 2
+    assert len(context["map"]["sources"]) == len(context["sources"])
+    assert all(-1 <= c <= 1 for xy in context["map"]["sources"] for c in xy)
+
+
+def test_reasoning_is_streamed_only_when_asked_for(client, chats):
+    _upload(client, DOCS)
+    chats["small"].thoughts = ["The excerpts ", "mention tides."]
+    assert client.get("/models").json()[0]["can_think"] is True
+
+    quiet = _stream(client, question="tides?")
+    assert [e for e in quiet if e["type"] == "thinking"] == []
+    assert chats["small"].think_calls[-1] is None
+
+    events = _stream(client, question="tides?", think=True)
+    kinds = [e["type"] for e in events if e["type"] in ("thinking", "token")]
+    assert kinds == ["thinking", "thinking", "token", "token"]
+    assert "".join(e["text"] for e in events if e["type"] == "thinking") == (
+        "The excerpts mention tides."
+    )
+    # Reasoning never leaks into the answer of the non-streaming API.
+    body = client.post("/ask", json={"question": "tides?", "think": True}).json()
+    assert body["answer"] == "The answer is 42 [1]."
+
+
+def test_stream_failures_arrive_as_an_error_event(client, chats, monkeypatch):
+    _upload(client, DOCS)
+
+    def broken(messages, think=None):
+        yield from ()
+        raise LLMError("Ollama error: out of memory")
+
+    monkeypatch.setattr(chats["small"], "chat_events", broken)
+    events = _stream(client, question="tides?")
+    assert events[-1] == {"type": "error", "message": "Ollama error: out of memory"}
+    assert (
+        client.post("/ask", json={"question": "x", "stream": True, "model": "nope"}).status_code
+        == 422
+    )
+
+
+def test_library_map_places_every_passage(client):
+    assert client.get("/map").json() == {"groups": [], "points": []}
+    _upload(client, DOCS)
+    data = client.get("/map").json()
+    assert data["groups"] == ["(top level)"]
+    assert len(data["points"]) == 3
+    assert all(-1 <= x <= 1 and -1 <= y <= 1 and g == 0 for x, y, g in data["points"])
+    assert max(abs(c) for x, y, _ in data["points"] for c in (x, y)) == 1
 
 
 def test_validation(client):
@@ -166,6 +242,7 @@ def test_models_are_listed_with_where_excerpts_go(client, monkeypatch):
             "default": True,
             "destination": None,
             "unavailable_reason": None,
+            "can_think": False,
         },
         {
             "id": "hosted",
@@ -173,6 +250,7 @@ def test_models_are_listed_with_where_excerpts_go(client, monkeypatch):
             "default": False,
             "destination": "api.example.com",
             "unavailable_reason": f"Set {HOSTED_KEY_ENV} in .env to use this model",
+            "can_think": False,
         },
     ]
     monkeypatch.setenv(HOSTED_KEY_ENV, "k")
@@ -185,9 +263,8 @@ def test_ask_with_a_chosen_model(client, chats):
     assert (body["answer"], body["model"]) == ("Hosted says 42 [1].", "hosted")
     assert len(chats["hosted"].calls) == 1 and chats["small"].calls == []
 
-    response = client.post("/ask", json={"question": "tides?", "model": "hosted", "stream": True})
-    events = [json.loads(line) for line in response.text.splitlines()]
-    assert events[0]["model"] == "hosted"
+    events = _stream(client, question="tides?", model="hosted")
+    assert next(e for e in events if e["type"] == "sources")["model"] == "hosted"
     assert "".join(e["text"] for e in events if e["type"] == "token") == "Hosted says 42 [1]."
 
 
@@ -211,8 +288,10 @@ def test_file_question_returns_the_files_that_were_looked_up(client, chats):
     assert "- big.txt | txt | 4.9 KB" in prompt
     assert prompt.index("File facts:") < prompt.index("Excerpts:") < prompt.index("Question:")
 
-    response = client.post("/ask", json={"question": "largest?", "stream": True})
-    opening = json.loads(response.text.splitlines()[0])
+    events = _stream(client, question="largest?")
+    opening = next(e for e in events if e["type"] == "sources")
+    planned = next(e for e in events if e.get("step") == "plan" and e["state"] == "done")
+    assert planned["detail"] == "Looked up files: 3 match"
     assert [f["name"] for f in opening["files"]] == ["big.txt", "notes.md"]
 
     documents = {d["source"]: d for d in client.get("/documents").json()}

@@ -7,9 +7,9 @@ from pathlib import Path
 from .api import build_service
 from .files import format_size
 from .models import ModelsFileError, UnknownModel
-from .ollama import LLMError
+from .ollama import ChatEvent, LLMError
 from .parsers import ParseError
-from .service import RagService
+from .service import Context, RagService
 from .store import StoreError
 
 
@@ -40,20 +40,34 @@ def _ingest(service: RagService, paths: list[str]) -> int:
     return 1 if failures else 0
 
 
-def _ask(service: RagService, question: str, top_k: int | None, model: str | None) -> int:
-    context, tokens = service.ask_stream(question, top_k, model)
-    spec = context.model
-    if spec.destination:
-        print(f"[{spec.label or spec.id}: excerpts are sent to {spec.destination}]\n")
-    for token in tokens:
-        print(token, end="", flush=True)
+def _ask(
+    service: RagService, question: str, top_k: int | None, model: str | None, think: bool
+) -> int:
+    context: Context | None = None
+    thinking = False
+    for event in service.ask_events(question, top_k, model, think or None):
+        if isinstance(event, Context):
+            context = event
+            if event.model.destination:
+                label = event.model.label or event.model.id
+                print(f"[{label}: excerpts are sent to {event.model.destination}]\n")
+        elif isinstance(event, ChatEvent) and event.kind == "thinking":
+            if not thinking:
+                print("Reasoning:\n", end="")
+                thinking = True
+            print(event.text, end="", flush=True)
+        elif isinstance(event, ChatEvent) and event.kind == "text":
+            if thinking:
+                print("\n\nAnswer:")
+                thinking = False
+            print(event.text, end="", flush=True)
     print()
-    if context.files:
+    if context and context.files:
         print("\nFiles looked up:")
         for f in context.files:
             where = f"  ({f.folder})" if f.folder else ""
             print(f"  {f.name}{where}  {format_size(f.size_bytes)}")
-    if context.sources:
+    if context and context.sources:
         print("\nSources:")
         for n, hit in enumerate(context.sources, start=1):
             where = f" ({hit.location})" if hit.location else ""
@@ -77,6 +91,10 @@ def main(argv: list[str] | None = None) -> int:
     ask.add_argument("question")
     ask.add_argument("-k", "--top-k", type=int, default=None)
     ask.add_argument("-m", "--model", default=None, help="chat model id (see `docs-rag models`)")
+
+    ask.add_argument(
+        "--think", action="store_true", help="show the model's reasoning, if it has any"
+    )
 
     sub.add_parser("models", help="list the chat models you can switch between")
 
@@ -110,7 +128,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "ingest":
             return _ingest(service, args.paths)
         if args.command == "ask":
-            return _ask(service, args.question, args.top_k, args.model)
+            return _ask(service, args.question, args.top_k, args.model, args.think)
         if args.command == "models":
             for m in service.models.describe():
                 where = f"hosted at {m['destination']}" if m["destination"] else "local"

@@ -7,6 +7,7 @@ import pytest
 
 from docs_rag.config import Settings
 from docs_rag.models import ModelRegistry, ModelSpec
+from docs_rag.ollama import ChatEvent
 from docs_rag.service import RagService
 from docs_rag.store import Store
 
@@ -44,6 +45,8 @@ class FakeChat:
         self.plan = {"about_files": False} if plan is None else plan
         self.calls: list[list[dict]] = []
         self.plan_calls: list[list[dict]] = []
+        self.thoughts: list[str] = []
+        self.think_calls: list[bool | None] = []
 
     def structured(self, messages: list[dict], schema: dict) -> dict:
         self.plan_calls.append(messages)
@@ -52,14 +55,18 @@ class FakeChat:
             raise self.plan
         return self.plan
 
-    def chat(self, messages: list[dict]) -> str:
-        self.calls.append(messages)
-        return self.reply
+    def can_think(self) -> bool:
+        return bool(self.thoughts)
 
-    def chat_stream(self, messages: list[dict]) -> Iterator[str]:
+    def chat_events(self, messages: list[dict], think: bool | None = None) -> Iterator[ChatEvent]:
         self.calls.append(messages)
+        self.think_calls.append(think)
+        if think:
+            yield from (ChatEvent("thinking", t, 0.5) for t in self.thoughts)
         half = len(self.reply) // 2
-        yield from [self.reply[:half], self.reply[half:]]
+        yield ChatEvent("text", self.reply[:half], 0.9)
+        yield ChatEvent("text", self.reply[half:], 0.25)
+        yield ChatEvent("stats", stats={"prompt_tokens": 100, "output_tokens": 2})
 
 
 SPECS = [

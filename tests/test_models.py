@@ -28,6 +28,10 @@ def _spec(**overrides) -> ModelSpec:
     return ModelSpec(**{**values, **overrides})
 
 
+def _text(backend) -> str:
+    return "".join(e.text for e in backend.chat_events(MESSAGES) if e.kind == "text")
+
+
 def _chat(handler, **overrides) -> OpenAIChat:
     return OpenAIChat(_spec(**overrides), transport=httpx.MockTransport(handler))
 
@@ -73,16 +77,16 @@ def test_openai_chat_sends_key_model_and_messages(monkeypatch):
         seen["url"] = str(request.url)
         seen["auth"] = request.headers["authorization"]
         seen["body"] = json.loads(request.content)
-        return httpx.Response(200, json={"choices": [{"message": {"content": "hello"}}]})
+        return httpx.Response(200, text='data: {"choices": [{"delta": {"content": "hello"}}]}\n\n')
 
-    assert _chat(handler).chat(MESSAGES) == "hello"
+    assert _text(_chat(handler)) == "hello"
     assert seen["url"] == "https://api.example.com/v1/chat/completions"
     assert seen["auth"] == "Bearer secret"
     assert seen["body"]["model"] == "qwen" and seen["body"]["messages"] == MESSAGES
-    assert seen["body"]["stream"] is False
+    assert seen["body"]["stream"] is True
 
 
-def test_openai_stream_yields_answer_text_only(monkeypatch):
+def test_openai_stream_separates_reasoning_from_the_answer(monkeypatch):
     monkeypatch.setenv(KEY_ENV, "secret")
     events = [
         {"choices": [{"delta": {"role": "assistant", "content": ""}}]},
@@ -97,7 +101,12 @@ def test_openai_stream_yields_answer_text_only(monkeypatch):
         assert json.loads(request.content)["stream"] is True
         return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
 
-    assert list(_chat(handler).chat_stream(MESSAGES)) == ["Hel", "lo"]
+    events = list(_chat(handler).chat_events(MESSAGES))
+    assert [(e.kind, e.text) for e in events] == [
+        ("thinking", "thinking..."),
+        ("text", "Hel"),
+        ("text", "lo"),
+    ]
 
 
 def test_missing_key_fails_without_calling_the_api(monkeypatch):
@@ -108,18 +117,18 @@ def test_missing_key_fails_without_calling_the_api(monkeypatch):
 
     chat = _chat(handler)
     with pytest.raises(LLMError, match=KEY_ENV):
-        chat.chat(MESSAGES)
+        chat.structured(MESSAGES, {})
     with pytest.raises(LLMError, match=KEY_ENV):
-        list(chat.chat_stream(MESSAGES))
+        _text(chat)
 
 
 def test_local_openai_server_needs_no_key():
     def handler(request: httpx.Request) -> httpx.Response:
         assert "authorization" not in request.headers
-        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+        return httpx.Response(200, text='data: {"choices": [{"delta": {"content": "ok"}}]}\n\n')
 
     chat = _chat(handler, api_key_env=None, base_url="http://localhost:1234/v1")
-    assert chat.chat(MESSAGES) == "ok"
+    assert _text(chat) == "ok"
 
 
 @pytest.mark.parametrize(
@@ -130,9 +139,9 @@ def test_api_errors_are_explained(monkeypatch, status, expected):
     monkeypatch.setenv(KEY_ENV, "secret")
     chat = _chat(lambda request: httpx.Response(status, text="boom"))
     with pytest.raises(LLMError, match=expected):
-        chat.chat(MESSAGES)
+        chat.structured(MESSAGES, {})
     with pytest.raises(LLMError, match=expected):
-        list(chat.chat_stream(MESSAGES))
+        _text(chat)
 
 
 MODELS_TOML = """
@@ -216,8 +225,7 @@ def test_shipped_models_file_is_valid():
     assert [s.id for s in specs if s.destination] == []
 
 
-@pytest.mark.parametrize("think", [False, True])
-def test_ollama_thinking_is_off_unless_the_model_asks_for_it(tmp_path, think):
+def _ollama_backend(tmp_path, think: bool, capabilities: list[str], lines: list[dict]):
     path = tmp_path / "models.toml"
     path.write_text(
         f"[[model]]\nid = 'q'\nprovider = 'ollama'\nmodel = 'qwen'\nthink = {str(think).lower()}\n"
@@ -227,62 +235,68 @@ def test_ollama_thinking_is_off_unless_the_model_asks_for_it(tmp_path, think):
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/ps":
             return httpx.Response(200, json={"models": []})
+        if request.url.path == "/api/show":
+            return httpx.Response(200, json={"capabilities": capabilities})
         bodies.append(json.loads(request.content))
-        line = json.dumps({"message": {"content": "ok"}, "done": True})
-        return httpx.Response(200, text=line + "\n")
+        return httpx.Response(200, text="".join(json.dumps(line) + "\n" for line in lines))
 
     ollama = OllamaClient("http://localhost:11434", "embed")
     ollama._http = httpx.Client(base_url=ollama.base_url, transport=httpx.MockTransport(handler))
     _, backend = build_registry(path, "q", ollama, 10).get()
+    return backend, bodies
 
-    assert backend.chat(MESSAGES) == "ok"
-    assert list(backend.chat_stream(MESSAGES)) == ["ok"]
-    assert [b["options"]["num_ctx"] for b in bodies] == [8192, 8192]
-    assert [(b["model"], b["think"], b["stream"]) for b in bodies] == [
-        ("qwen", think, False),
-        ("qwen", think, True),
+
+@pytest.mark.parametrize(
+    "configured,asked,capable,sent",
+    [
+        (False, None, True, False),  # off unless the model or the request asks for it
+        (True, None, True, True),
+        (False, True, True, True),
+        (True, False, True, False),
+        (True, True, False, False),  # never asked of a model that cannot reason
+    ],
+)
+def test_ollama_thinks_only_when_asked_and_able(tmp_path, configured, asked, capable, sent):
+    capabilities = ["completion", "thinking"] if capable else ["completion"]
+    done = {"message": {"content": "ok"}, "done": True}
+    backend, bodies = _ollama_backend(tmp_path, configured, capabilities, [done])
+
+    assert backend.can_think() is capable
+    assert [e.text for e in backend.chat_events(MESSAGES, asked) if e.kind == "text"] == ["ok"]
+    body = bodies[0]
+    assert (body["model"], body["think"], body["stream"]) == ("qwen", sent, True)
+    assert body["options"]["num_ctx"] == 8192 and body["logprobs"] is True
+
+
+def test_ollama_stream_carries_reasoning_confidence_and_stats(tmp_path):
+    lines = [
+        {"message": {"content": ""}, "logprobs": [{"token": "<|channel>", "logprob": -0.1}]},
+        {"message": {"thinking": "Let me see"}, "logprobs": [{"token": "x", "logprob": -0.6931}]},
+        {"message": {"content": "Yes"}, "logprobs": [{"token": "Yes", "logprob": 0.0}]},
+        {"message": {"content": "."}},
+        {
+            "message": {"content": ""},
+            "done": True,
+            "prompt_eval_count": 120,
+            "eval_count": 40,
+            "eval_duration": 2_000_000_000,
+            "load_duration": 500_000_000,
+        },
     ]
+    backend, _ = _ollama_backend(tmp_path, True, ["thinking"], lines)
 
-
-def test_switching_chat_models_unloads_the_other_ones_but_not_the_embedder(tmp_path):
-    path = tmp_path / "models.toml"
-    path.write_text(
-        "".join(
-            f"[[model]]\nid = '{m}'\nprovider = 'ollama'\nmodel = '{m}'\n"
-            for m in ("small", "big", "huge:27b")
-        )
-    )
-    unloaded = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/api/ps":
-            names = ["big:latest", "huge:27b", "embed:latest", "someone-elses:latest"]
-            return httpx.Response(200, json={"models": [{"name": n} for n in names]})
-        body = json.loads(request.content)
-        if request.url.path == "/api/generate":
-            assert body["keep_alive"] == 0
-            unloaded.append(body["model"])
-            return httpx.Response(200, json={"done": True})
-        return httpx.Response(200, json={"message": {"content": "ok"}})
-
-    ollama = OllamaClient("http://localhost:11434", "embed")
-    ollama._http = httpx.Client(base_url=ollama.base_url, transport=httpx.MockTransport(handler))
-    registry = build_registry(path, "small", ollama, 10)
-
-    assert registry.get("big")[1].chat(MESSAGES) == "ok"
-    assert unloaded == ["huge:27b"]  # not itself, the embedder, or a model that is not ours
-
-
-def test_unload_failure_does_not_block_the_answer():
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/api/ps":
-            return httpx.Response(500)
-        return httpx.Response(200, json={"message": {"content": "ok"}})
-
-    ollama = OllamaClient("http://localhost:11434", "embed")
-    ollama._http = httpx.Client(base_url=ollama.base_url, transport=httpx.MockTransport(handler))
-    assert ollama.unload_others("a", ["b"]) == []
-    assert ollama.chat("a", MESSAGES) == "ok"
+    events = list(backend.chat_events(MESSAGES))
+    assert [(e.kind, e.text, e.probability) for e in events[:3]] == [
+        ("thinking", "Let me see", 0.5),
+        ("text", "Yes", 1.0),
+        ("text", ".", None),
+    ]
+    assert events[3].kind == "stats" and events[3].stats == {
+        "prompt_tokens": 120,
+        "output_tokens": 40,
+        "generation_seconds": 2.0,
+        "load_seconds": 0.5,
+    }
 
 
 def test_structured_output_requests_a_schema_from_both_providers(monkeypatch):

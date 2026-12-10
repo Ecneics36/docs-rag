@@ -12,11 +12,11 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .config import Settings
-from .files import FileInfo
+from .files import FileInfo, describe_files
 from .models import UnknownModel, build_registry
-from .ollama import LLMError, OllamaClient
+from .ollama import ChatEvent, LLMError, OllamaClient
 from .parsers import ParseError
-from .service import RagService
+from .service import Context, RagService, Step
 from .store import Hit, Store, StoreError
 
 _INDEX_HTML = Path(__file__).parent / "static" / "index.html"
@@ -53,6 +53,8 @@ class AskIn(BaseModel):
     question: str = Field(min_length=1, max_length=4000)
     top_k: int | None = Field(default=None, ge=1, le=50)
     model: str | None = Field(default=None, max_length=200)  # an id from GET /models
+    # Let a reasoning model think first and stream that reasoning. None: the model's default.
+    think: bool | None = None
     stream: bool = False
 
 
@@ -72,6 +74,7 @@ class ModelOut(BaseModel):
     # Outside host that receives the question and excerpts; null when the model is local.
     destination: str | None
     unavailable_reason: str | None
+    can_think: bool  # can stream its reasoning when asked to
 
 
 class FileOut(BaseModel):
@@ -250,12 +253,15 @@ def create_app(service: RagService | None = None) -> FastAPI:
     def ask(request: Request, body: AskIn):
         """Answer a question from the indexed documents.
 
-        With `"stream": true` the response is newline-delimited JSON: one
-        `sources` event, then `token` events, then `done` (or `error`).
+        With `"stream": true` the response is newline-delimited JSON, in order: `step`
+        events (each stage starting and finishing, with timings), one `sources` event,
+        `thinking` events (a reasoning model's own reasoning, when `think` is on),
+        `token` events (the answer; `p` is the model's confidence in that token),
+        `stats`, then `done`. An `error` event ends the stream early.
         """
         service = svc(request)
         if not body.stream:
-            answer = service.ask(body.question, body.top_k, body.model)
+            answer = service.ask(body.question, body.top_k, body.model, body.think)
             return AnswerOut(
                 answer=answer.answer,
                 model=answer.model.id,
@@ -263,25 +269,61 @@ def create_app(service: RagService | None = None) -> FastAPI:
                 sources=_sources(answer.sources),
             )
 
-        context, tokens = service.ask_stream(body.question, body.top_k, body.model)
+        service.models.spec(body.model)  # an unknown model is a 422, not a stream
+
+        def describe(event) -> dict:
+            if isinstance(event, Step):
+                return {
+                    "type": "step",
+                    "step": event.name,
+                    "state": event.state,
+                    "ms": event.ms,
+                    "detail": event.detail,
+                }
+            if isinstance(event, Context):
+                return {
+                    "type": "sources",
+                    "model": event.model.id,
+                    "files": [f.model_dump() for f in _files(event.files)],
+                    "sources": [s.model_dump() for s in _sources(event.sources)],
+                    "map": {"question": event.question_xy, "sources": event.source_xy},
+                }
+            assert isinstance(event, ChatEvent)
+            if event.kind == "stats":
+                return {"type": "stats", **(event.stats or {})}
+            kind = "token" if event.kind == "text" else "thinking"
+            return {"type": kind, "text": event.text, "p": event.probability}
 
         def events() -> Iterator[str]:
-            opening = {
-                "type": "sources",
-                "model": context.model.id,
-                "files": [f.model_dump() for f in _files(context.files)],
-                "sources": [s.model_dump() for s in _sources(context.sources)],
-            }
-            yield json.dumps(opening) + "\n"
             try:
-                for token in tokens:
-                    yield json.dumps({"type": "token", "text": token}) + "\n"
-            except LLMError as exc:
+                for event in service.ask_events(body.question, body.top_k, body.model, body.think):
+                    yield json.dumps(describe(event)) + "\n"
+            except (LLMError, StoreError) as exc:
                 yield json.dumps({"type": "error", "message": str(exc)}) + "\n"
                 return
             yield json.dumps({"type": "done"}) + "\n"
 
         return StreamingResponse(events(), media_type="application/x-ndjson")
+
+    @app.get("/map")
+    def library_map(request: Request) -> dict:
+        """Every indexed passage as a point on a 2D map of the library: passages about
+        similar things sit close together. `points` rows are [x, y, group index]."""
+        service = svc(request)
+        projection = service.store.projection()
+        if projection is None:
+            return {"groups": [], "points": []}
+        _, files = describe_files(service.store.list_documents())
+        group_of = {f.document_id: f.folder.split("/")[0] or "(top level)" for f in files}
+        groups = sorted(set(group_of.values()))
+        index = {name: i for i, name in enumerate(groups)}
+        points = [
+            [round(float(x), 3), round(float(y), 3), index[group_of[document_id]]]
+            for (x, y), document_id in zip(
+                projection.coords, projection.document_ids, strict=True
+            )
+        ]
+        return {"groups": groups, "points": points}
 
     return app
 

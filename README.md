@@ -46,6 +46,7 @@ cited passages, add files). Interactive API docs are at http://127.0.0.1:8000/do
 |---|---|---|
 | GET | `/` | Web UI |
 | GET | `/models` | Chat models you can switch between |
+| GET | `/map` | Every indexed passage as a point on a 2D map of the library |
 | GET | `/health` | Is Ollama reachable, are the models pulled, document count |
 | POST | `/documents` | Upload one or more files (multipart field `files`) |
 | POST | `/documents/url` | Fetch and index a web page: `{"url": "..."}` |
@@ -60,8 +61,10 @@ curl -s http://127.0.0.1:8000/ask -H 'content-type: application/json' \
   -d '{"question": "What did the report conclude?"}'
 ```
 
-With `"stream": true`, `/ask` returns newline-delimited JSON: a `sources` event, then
-`token` events, then `done`.
+With `"stream": true`, `/ask` returns newline-delimited JSON: `step` events (each stage
+starting and finishing, with timings), a `sources` event, `thinking` events (when
+`"think": true` and the model can reason), `token` events (`p` is the model's confidence
+in that piece), `stats`, then `done`. An `error` event ends the stream early.
 
 ## Questions about the files themselves
 
@@ -80,6 +83,29 @@ File size and modified date are recorded at ingest. Documents indexed before thi
 existed show "size unknown" until you run `docs-rag ingest` on the same folder again;
 that only records the facts and does not re-index unchanged files. Uploads and URLs
 have a size but no modified date. Page counts are for PDFs.
+
+## Watching an answer being made
+
+The web page shows what is actually happening while a question is answered. Nothing
+in it is decorative: every element is driven by an event from the server.
+
+- **Steps with timings**: reading the question (embedding it), searching the library,
+  checking whether it is a question about the files, writing the answer.
+- **A map of your library**: every indexed passage is a dot, placed so that passages
+  about similar things sit close together. Your question lands on the map and lines
+  run to the passages that were handed to the model. The map is the embeddings
+  flattened from hundreds of dimensions to two (their two principal components), so
+  it shows neighbourhoods, not exact distances; the match scores stay exact.
+- **The model's reasoning**, when "Show the model's reasoning" is ticked: the one line
+  it is thinking right now, a pulse on the map each time it mentions a passage, and a
+  one-line summary at the end. The full text is folded away under "Full reasoning". Only reasoning models expose this (Gemma 4 and Qwen 3.8 here, not
+  Llama 3.2), and thinking first makes the answer slower. `docs-rag ask --think` does
+  the same in the terminal.
+- **Uncertain words**: tick "Shade uncertain words" to tint each piece of the answer by
+  how unsure the model was when it chose it. This is the model's own word-by-word
+  probability, a hint about where to double-check, not a measure of truth.
+- **Speed**: tokens written, tokens per second, and how much of your documents the
+  model read.
 
 ## Choosing a chat model
 
@@ -126,7 +152,8 @@ most likely to change:
 `store.py` keeps text and unit-normalised vectors in SQLite and searches by exact
 cosine similarity → `service.py` puts the top chunks into a prompt that tells the model
 to answer only from them and cite `[n]` → `models.py` sends it to the chosen chat model.
-`files.py` adds the facts about the files themselves.
+`files.py` adds the facts about the files themselves. `/ask` streams each of these stages as it
+happens, which is what the web page draws.
 
 ## Limits
 

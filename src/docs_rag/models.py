@@ -18,7 +18,7 @@ import httpx
 from dotenv import dotenv_values
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 
-from .ollama import LLMError, Message, OllamaClient
+from .ollama import ChatEvent, LLMError, Message, OllamaClient
 
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
 _OLLAMA_CLOUD_SUFFIXES = (":cloud", "-cloud")
@@ -75,13 +75,18 @@ def read_secret(name: str) -> str | None:
 
 
 class ChatBackend(Protocol):
-    def chat(self, messages: list[Message]) -> str: ...
-
     def structured(self, messages: list[Message], schema: dict) -> dict:
         """A reply constrained to a JSON schema, parsed. Raises ValueError if it is not JSON."""
         ...
 
-    def chat_stream(self, messages: list[Message]) -> Iterator[str]: ...
+    def chat_events(
+        self, messages: list[Message], think: bool | None = None
+    ) -> Iterator[ChatEvent]:
+        """Stream the reply. `think` asks a reasoning model to think first (None means
+        the model's configured default); it is ignored by models that cannot."""
+        ...
+
+    def can_think(self) -> bool: ...
 
 
 class OllamaChat:
@@ -93,17 +98,19 @@ class OllamaChat:
         self._think = think
         self._siblings = list(siblings)  # the other local chat models, unloaded before use
 
-    def chat(self, messages: list[Message]) -> str:
-        self._client.unload_others(self._model, self._siblings)
-        return self._client.chat(self._model, messages, self._think)
-
     def structured(self, messages: list[Message], schema: dict) -> dict:
         self._client.unload_others(self._model, self._siblings)
         return self._client.chat_json(self._model, messages, schema)
 
-    def chat_stream(self, messages: list[Message]) -> Iterator[str]:
+    def can_think(self) -> bool:
+        return self._client.can_think(self._model)
+
+    def chat_events(
+        self, messages: list[Message], think: bool | None = None
+    ) -> Iterator[ChatEvent]:
         self._client.unload_others(self._model, self._siblings)
-        return self._client.chat_stream(self._model, messages, self._think)
+        wanted = self._think if think is None else think
+        return self._client.chat_events(self._model, messages, wanted and self.can_think())
 
 
 class OpenAIChat:
@@ -156,17 +163,6 @@ class OpenAIChat:
             return LLMError(f"{self._host} timed out")
         return LLMError(f"Cannot reach {self._host}. ({exc})")
 
-    def chat(self, messages: list[Message]) -> str:
-        headers = self._headers()
-        try:
-            response = self._http.post(
-                "/chat/completions", json=self._body(messages, False), headers=headers
-            )
-            response.raise_for_status()
-        except httpx.HTTPError as exc:
-            raise self._fail(exc) from exc
-        return response.json()["choices"][0]["message"]["content"] or ""
-
     def structured(self, messages: list[Message], schema: dict) -> dict:
         headers = self._headers()
         body = self._body(messages, False) | {
@@ -183,7 +179,12 @@ class OpenAIChat:
             raise self._fail(exc) from exc
         return json.loads(response.json()["choices"][0]["message"]["content"] or "")
 
-    def chat_stream(self, messages: list[Message]) -> Iterator[str]:
+    def can_think(self) -> bool:
+        return False  # not controllable over this API; reasoning is shown if it is sent
+
+    def chat_events(
+        self, messages: list[Message], think: bool | None = None
+    ) -> Iterator[ChatEvent]:
         headers = self._headers()
         try:
             with self._http.stream(
@@ -202,10 +203,11 @@ class OpenAIChat:
                     if event.get("error"):
                         raise LLMError(f"{self._host} error: {event['error']}")
                     for choice in event.get("choices") or []:
-                        # Only the answer text; reasoning deltas of thinking models are dropped.
-                        text = (choice.get("delta") or {}).get("content")
-                        if text:
-                            yield text
+                        delta = choice.get("delta") or {}
+                        if delta.get("reasoning_content"):
+                            yield ChatEvent("thinking", delta["reasoning_content"])
+                        if delta.get("content"):
+                            yield ChatEvent("text", delta["content"])
         except httpx.HTTPError as exc:
             raise self._fail(exc) from exc
 
@@ -246,6 +248,7 @@ class ModelRegistry:
                 "default": spec.id == self.default,
                 "destination": spec.destination,
                 "unavailable_reason": spec.unavailable_reason(),
+                "can_think": self.get(spec.id)[1].can_think(),
             }
             for spec in self._specs.values()
         ]

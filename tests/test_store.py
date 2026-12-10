@@ -155,3 +155,31 @@ def test_index_created_before_file_facts_is_upgraded(tmp_path):
         )
         assert [h.source for h in s.search(np.array([1, 0, 0], dtype=np.float32), 1)] == ["old.pdf"]
         s.close()
+
+
+def test_projection_maps_similar_passages_close_together(store):
+    rng = np.random.default_rng(0)
+    a, b = rng.normal(size=16), rng.normal(size=16)
+    vectors = [a + rng.normal(scale=0.05, size=16) for _ in range(5)]
+    vectors += [b + rng.normal(scale=0.05, size=16) for _ in range(5)]
+    assert store.projection() is None  # nothing to map yet
+    _put(store, "a.txt", vectors[:5])
+    _put(store, "b.txt", vectors[5:])
+
+    projection = store.projection()
+    assert projection.coords.shape == (10, 2) and float(np.abs(projection.coords).max()) == 1.0
+    assert len(set(projection.document_ids[:5])) == 1
+    first, second = projection.coords[:5], projection.coords[5:]
+    spread = max(np.linalg.norm(first - first.mean(0), axis=1).max(), 1e-9)
+    assert np.linalg.norm(first.mean(0) - second.mean(0)) > 5 * spread
+
+    # A query lands where its neighbours are, and a stored chunk lands on itself.
+    near_a = np.array(projection.place(a))
+    assert np.linalg.norm(near_a - first.mean(0)) < np.linalg.norm(near_a - second.mean(0))
+    chunk = projection.chunk_ids[0]
+    assert np.allclose(projection.position(chunk), projection.place(vectors[0]), atol=1e-4)
+    assert projection.position(999_999) is None
+
+    assert store.projection() is projection  # cached until the index changes
+    _put(store, "c.txt", [rng.normal(size=16)])
+    assert len(store.projection().chunk_ids) == 11

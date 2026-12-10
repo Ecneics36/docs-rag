@@ -69,6 +69,32 @@ class Hit:
     score: float
 
 
+@dataclass(frozen=True)
+class Projection:
+    """A flat map of the index: every chunk's embedding reduced to two dimensions
+    (its two principal components), scaled into [-1, 1]."""
+
+    chunk_ids: list[int]
+    document_ids: list[int]
+    coords: np.ndarray  # (chunks, 2)
+    mean: np.ndarray
+    basis: np.ndarray  # (2, dim)
+    scale: float
+
+    def place(self, vector: np.ndarray) -> tuple[float, float]:
+        """Where an embedding (e.g. a question) falls on the same map."""
+        unit = _normalize(np.asarray(vector, dtype=np.float32).reshape(1, -1))[0]
+        x, y = np.clip((unit - self.mean) @ self.basis.T / self.scale, -1.5, 1.5)
+        return float(x), float(y)
+
+    def position(self, chunk_id: int) -> tuple[float, float] | None:
+        try:
+            x, y = self.coords[self.chunk_ids.index(chunk_id)]
+        except ValueError:
+            return None
+        return float(x), float(y)
+
+
 def _normalize(matrix: np.ndarray) -> np.ndarray:
     norms = np.linalg.norm(matrix, axis=1, keepdims=True)
     norms[norms == 0] = 1.0
@@ -87,6 +113,7 @@ class Store:
         self._lock = threading.RLock()
         self._cache: tuple[list[int], np.ndarray] | None = None
         self._cache_version = -1
+        self._projection: tuple[np.ndarray, Projection] | None = None
 
     def _migrate(self) -> None:
         """Add columns introduced after an index was first created."""
@@ -262,6 +289,36 @@ class Store:
             )
             self._cache = (ids, matrix)
         return self._cache
+
+    def projection(self) -> Projection | None:
+        """The 2D map of the current index, or None when it is too small to map.
+        Recomputed only when the index changes."""
+        with self._lock:
+            ids, matrix = self._matrix()
+            if len(ids) < 3:
+                return None
+            if self._projection is None or self._projection[0] is not matrix:
+                mean = matrix.mean(axis=0)
+                centered = matrix - mean
+                # Principal components from the (dim x dim) covariance: cheap even for
+                # hundreds of thousands of chunks.
+                _, vectors = np.linalg.eigh(centered.T @ centered)
+                basis = vectors[:, -2:][:, ::-1].T.astype(np.float32)
+                basis *= np.where(basis.sum(axis=1, keepdims=True) < 0, -1, 1)  # stable signs
+                coords = centered @ basis.T
+                scale = float(np.abs(coords).max()) or 1.0
+                rows = self._conn.execute("SELECT id, document_id FROM chunks").fetchall()
+                document_of = {r["id"]: r["document_id"] for r in rows}
+                projection = Projection(
+                    chunk_ids=ids,
+                    document_ids=[document_of[i] for i in ids],
+                    coords=(coords / scale).astype(np.float32),
+                    mean=mean,
+                    basis=basis,
+                    scale=scale,
+                )
+                self._projection = (matrix, projection)
+            return self._projection[1]
 
     def search(self, query: np.ndarray, k: int) -> list[Hit]:
         """The `k` chunks most similar to the query vector, best first."""

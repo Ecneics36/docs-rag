@@ -1,7 +1,9 @@
 """Client for an Ollama server: embeddings, chat, and model status."""
 
 import json
+import math
 from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import Protocol
 
 import httpx
@@ -12,6 +14,23 @@ Message = dict[str, str]
 
 class LLMError(RuntimeError):
     """A model backend is unreachable, misconfigured, or refused the request."""
+
+
+@dataclass(frozen=True)
+class ChatEvent:
+    """One piece of a streamed reply.
+
+    kind "thinking": text of the model's own reasoning, for models that expose it.
+    kind "text":     text of the answer.
+    kind "stats":    final counts from the backend (`stats`).
+    `probability` is how likely the model rated the token it just produced, when the
+    backend reports it.
+    """
+
+    kind: str
+    text: str = ""
+    probability: float | None = None
+    stats: dict | None = None
 
 
 class Embedder(Protocol):
@@ -35,6 +54,7 @@ class OllamaClient:
         self.base_url = base_url.rstrip("/")
         self.embed_model = embed_model
         self.num_ctx = num_ctx
+        self._capabilities: dict[str, frozenset[str]] = {}
         self._http = httpx.Client(base_url=self.base_url, timeout=timeout_s)
 
     def close(self) -> None:
@@ -117,16 +137,6 @@ class OllamaClient:
             "options": {"temperature": 0.2, "num_ctx": self.num_ctx},
         }
 
-    def chat(self, model: str, messages: list[Message], think: bool = False) -> str:
-        try:
-            response = self._http.post(
-                "/api/chat", json=self._chat_body(model, messages, False, think)
-            )
-            response.raise_for_status()
-        except httpx.HTTPError as exc:
-            raise self._fail(exc, model) from exc
-        return response.json()["message"]["content"]
-
     def chat_json(self, model: str, messages: list[Message], schema: dict) -> dict:
         """One reply constrained to `schema` (Ollama structured output), parsed."""
         body = self._chat_body(model, messages, stream=False, think=False)
@@ -139,13 +149,29 @@ class OllamaClient:
             raise self._fail(exc, model) from exc
         return json.loads(response.json()["message"]["content"])
 
-    def chat_stream(
+    def can_think(self, model: str) -> bool:
+        """Whether Ollama lists `model` as able to stream its reasoning."""
+        if model not in self._capabilities:
+            try:
+                response = self._http.post("/api/show", json={"model": model}, timeout=10)
+                response.raise_for_status()
+            except httpx.HTTPError:
+                return False  # not cached: Ollama may just not be up yet
+            self._capabilities[model] = frozenset(response.json().get("capabilities") or [])
+        return "thinking" in self._capabilities[model]
+
+    @staticmethod
+    def _probability(event: dict) -> float | None:
+        logprobs = event.get("logprobs") or []
+        logprob = logprobs[0].get("logprob") if logprobs else None
+        return None if logprob is None else round(math.exp(min(0.0, logprob)), 3)
+
+    def chat_events(
         self, model: str, messages: list[Message], think: bool = False
-    ) -> Iterator[str]:
+    ) -> Iterator[ChatEvent]:
+        body = self._chat_body(model, messages, True, think) | {"logprobs": True}
         try:
-            with self._http.stream(
-                "POST", "/api/chat", json=self._chat_body(model, messages, True, think)
-            ) as response:
+            with self._http.stream("POST", "/api/chat", json=body) as response:
                 if response.is_error:
                     response.read()
                 response.raise_for_status()
@@ -155,9 +181,23 @@ class OllamaClient:
                     event = json.loads(line)
                     if event.get("error"):
                         raise LLMError(f"Ollama error: {event['error']}")
-                    text = event.get("message", {}).get("content", "")
-                    if text:
-                        yield text
+                    message = event.get("message", {})
+                    probability = self._probability(event)
+                    if message.get("thinking"):
+                        yield ChatEvent("thinking", message["thinking"], probability)
+                    if message.get("content"):
+                        yield ChatEvent("text", message["content"], probability)
+                    if event.get("done"):
+                        seconds = event.get("eval_duration", 0) / 1e9
+                        yield ChatEvent(
+                            "stats",
+                            stats={
+                                "prompt_tokens": event.get("prompt_eval_count"),
+                                "output_tokens": event.get("eval_count"),
+                                "generation_seconds": round(seconds, 2) if seconds else None,
+                                "load_seconds": round(event.get("load_duration", 0) / 1e9, 2),
+                            },
+                        )
         except httpx.HTTPError as exc:
             raise self._fail(exc, model) from exc
 

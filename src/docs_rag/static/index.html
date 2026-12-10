@@ -70,6 +70,48 @@
   .model-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 10px; }
   .model-row label { color: var(--muted); font-size: .9rem; }
   #model-note.hosted { color: var(--error); }
+  .steps { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  .step { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+          padding: 9px 11px; font-size: .85rem; min-width: 0; }
+  .step b { display: flex; align-items: center; gap: 7px; font-weight: 600; }
+  .step b::before { content: ""; width: 8px; height: 8px; border-radius: 50%; flex: none;
+                    border: 2px solid var(--line); }
+  .step.active { border-color: var(--accent); }
+  .step.active b::before { border-color: var(--accent); animation: pulse 1s ease-in-out infinite; }
+  .step.done b::before { background: var(--accent); border-color: var(--accent); }
+  .step .ms { color: var(--text); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .step small { display: block; color: var(--muted); margin-top: 3px; min-height: 2.6em;
+                line-height: 1.3; }
+  @keyframes pulse { 50% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 30%, transparent); } }
+  .map-wrap { position: relative; margin-top: 8px; background: var(--panel);
+              border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  #map { display: block; width: 100%; height: 280px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 16px; padding: 8px 12px; font-size: .8rem;
+            color: var(--muted); border-top: 1px solid var(--line); }
+  .legend i { display: inline-block; width: 9px; height: 9px; border-radius: 50%;
+              margin-right: 6px; vertical-align: -1px; }
+  .legend .passage i { background: var(--muted); opacity: .5; width: 5px; height: 5px; }
+  .legend .q i { background: transparent; border: 2px solid var(--text); }
+  .legend .src i { background: var(--accent); }
+  #tip { position: absolute; pointer-events: none; background: var(--text); color: var(--bg);
+         font-size: .78rem; padding: 3px 8px; border-radius: 6px; white-space: nowrap;
+         transform: translate(-50%, -140%); }
+  #thought { margin: 0 0 8px; padding-left: 14px; border-left: 3px solid var(--line);
+             color: var(--muted); font-size: .92rem; font-style: italic;
+             white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #thought.live { border-left-color: var(--accent); }
+  #thought.summary { font-style: normal; white-space: normal; }
+  #thinking { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow-y: auto;
+              padding: 0 14px 14px; color: var(--muted); font-size: .88rem; }
+  #stats { color: var(--muted); font-size: .85rem; margin: 8px 2px 0;
+           font-variant-numeric: tabular-nums; min-height: 1.4em; }
+  .check { display: inline-flex; align-items: center; gap: 6px; color: var(--muted);
+           font-size: .9rem; }
+  .check input { accent-color: var(--accent); }
+  #answer span { border-radius: 3px; }
+  #answer.confidence span { background: color-mix(in srgb, var(--accent) calc(var(--doubt) * 55%), transparent); }
+  @media (max-width: 600px) { .steps { grid-template-columns: repeat(2, 1fr); } }
+  @media (prefers-reduced-motion: reduce) { .step.active b::before { animation: none; } }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -88,10 +130,34 @@
     <select id="model"></select>
     <span class="note" id="model-note"></span>
   </div>
+  <div class="model-row">
+    <label class="check" title="Reasoning models think the question through first. Slower.">
+      <input type="checkbox" id="think"> Show the model's reasoning</label>
+    <label class="check" title="Shade each word by how unsure the model was when it chose it.">
+      <input type="checkbox" id="confidence"> Shade uncertain words</label>
+  </div>
 
   <section id="result" hidden>
+    <h2>How this answer is being made</h2>
+    <div class="steps" id="steps"></div>
+    <div class="map-wrap" id="map-wrap" hidden>
+      <canvas id="map" role="img"
+              aria-label="Map of your library: every indexed passage as a dot, with your question and the passages it matched"></canvas>
+      <div id="tip" hidden></div>
+      <div class="legend">
+        <span class="passage"><i></i>Each dot is a passage; similar topics sit close together</span>
+        <span class="q"><i></i>Your question</span>
+        <span class="src"><i></i>Passages given to the model</span>
+      </div>
+    </div>
+    <div id="thinking-block" hidden>
+      <h2>Reasoning</h2>
+      <p id="thought"></p>
+      <details><summary>Full reasoning</summary><div id="thinking"></div></details>
+    </div>
     <h2 id="answer-heading">Answer</h2>
-    <div id="answer" aria-live="polite"></div>
+    <div id="answer"></div>
+    <p id="stats"></p>
     <div id="files-block" hidden>
       <h2>Files looked up</h2>
       <ul class="docs" id="files-found"></ul>
@@ -181,6 +247,11 @@ function describeModel() {
       ? `Hosted: your question, file names and matching excerpts are sent to ${chosen.destination}.`
       : "Runs on this Mac. Nothing leaves it.";
   note.classList.toggle("hosted", Boolean(chosen && chosen.destination));
+  const think = $("think"), able = Boolean(chosen && chosen.can_think);
+  think.disabled = !able;
+  think.parentElement.title = able
+    ? "The model thinks the question through first, and you watch. Slower."
+    : "This model does not expose its reasoning. Try Gemma 4 or Qwen 3.8.";
 }
 
 async function loadModels() {
@@ -207,6 +278,228 @@ $("model").addEventListener("change", () => {
   localStorage.setItem("docs-rag-model", $("model").value);
   describeModel();
 });
+
+// ---- Live view: steps, library map, reasoning, speed ----
+const STEPS = [
+  ["embed", "Read the question"], ["search", "Search the library"],
+  ["plan", "Check the files"], ["generate", "Write the answer"],
+];
+const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const seconds = (ms) => ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`;
+
+function resetSteps() {
+  $("steps").replaceChildren(...STEPS.map(([id, label]) => {
+    const box = el("div", null, "step");
+    box.id = `step-${id}`;
+    box.append(el("b", label), el("small", ""));
+    return box;
+  }));
+}
+
+function showStep(message) {
+  const box = $(`step-${message.step}`);
+  if (!box) return;
+  box.className = `step ${message.state === "start" ? "active" : "done"}`;
+  if (message.state === "done") {
+    const took = el("span", seconds(message.ms), "ms");
+    box.querySelector("small").replaceChildren(took, message.detail ? ` · ${message.detail}` : "");
+  }
+}
+
+const map = { points: [], groups: [], question: null, sources: [], started: 0, frame: 0, busy: false };
+
+async function loadMap() {
+  try {
+    const data = await (await fetch("/map")).json();
+    map.points = data.points; map.groups = data.groups;
+  } catch { map.points = []; }
+}
+
+function mapGeometry() {
+  const canvas = $("map"), box = canvas.getBoundingClientRect(), pad = 18;
+  // Fit the range actually used, so the library fills the panel.
+  let x0 = -1, x1 = 1, y0 = -1, y1 = 1;
+  const all = [map.question, ...map.sources.map((s) => s.xy)].filter(Boolean);
+  for (const [x, y] of all) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+  return {
+    canvas, width: box.width, height: box.height,
+    at: ([x, y]) => [pad + (x - x0) / (x1 - x0) * (box.width - 2 * pad),
+                     pad + (1 - (y - y0) / (y1 - y0)) * (box.height - 2 * pad)],
+  };
+}
+
+function drawMap(now) {
+  const { canvas, width, height, at } = mapGeometry();
+  const ratio = devicePixelRatio || 1;
+  if (canvas.width !== Math.round(width * ratio)) {
+    canvas.width = Math.round(width * ratio); canvas.height = Math.round(height * ratio);
+  }
+  const ctx = canvas.getContext("2d"), css = getComputedStyle(document.documentElement);
+  const ink = (name) => css.getPropertyValue(name).trim();
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+
+  ctx.fillStyle = ink("--muted");
+  ctx.globalAlpha = map.points.length > 3000 ? 0.3 : 0.5;
+  const dot = map.points.length > 3000 ? 2 : 3;
+  for (const point of map.points) {
+    const [x, y] = at(point);
+    ctx.fillRect(x - dot / 2, y - dot / 2, dot, dot);
+  }
+  ctx.globalAlpha = 1;
+  if (!map.question) return;
+
+  // Lines grow from the question to each matched passage, in rank order.
+  const elapsed = still ? 1e9 : now - map.started;
+  const [qx, qy] = at(map.question);
+  // Drawn last-to-first so the best match ends up on top where they overlap.
+  [...map.sources.keys()].reverse().forEach((i) => {
+    const source = map.sources[i];
+    if (!source.xy) return;
+    const grow = Math.max(0, Math.min(1, (elapsed - 250 - i * 140) / 450));
+    if (!grow) return;
+    const [sx, sy] = at(source.xy);
+    ctx.strokeStyle = ink("--accent"); ctx.lineWidth = 2; ctx.globalAlpha = 0.25 + 0.6 * source.score;
+    ctx.beginPath(); ctx.moveTo(qx, qy);
+    ctx.lineTo(qx + (sx - qx) * grow, qy + (sy - qy) * grow); ctx.stroke();
+    ctx.globalAlpha = 1;
+    if (grow < 1) return;
+    const flash = still || !source.pulse ? 1 : (now - source.pulse) / 900;
+    if (flash < 1) {  // the model just mentioned this passage in its reasoning
+      ctx.strokeStyle = ink("--accent"); ctx.lineWidth = 2; ctx.globalAlpha = 1 - flash;
+      ctx.beginPath(); ctx.arc(sx, sy, 11 + flash * 20, 0, 7); ctx.stroke(); ctx.globalAlpha = 1;
+    }
+    ctx.fillStyle = ink("--panel"); ctx.beginPath(); ctx.arc(sx, sy, 11, 0, 7); ctx.fill();
+    ctx.fillStyle = ink("--accent"); ctx.beginPath(); ctx.arc(sx, sy, 9, 0, 7); ctx.fill();
+    ctx.fillStyle = ink("--accent-text"); ctx.font = "700 11px system-ui";
+    ctx.textBaseline = "middle"; ctx.textAlign = "center";
+    ctx.fillText(String(source.n), sx, sy + 0.5);
+  });
+  if (map.busy && !still) {  // a ring keeps expanding while the model is working
+    const phase = (now % 1600) / 1600;
+    ctx.strokeStyle = ink("--text"); ctx.globalAlpha = 0.5 * (1 - phase); ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(qx, qy, 7 + phase * 22, 0, 7); ctx.stroke(); ctx.globalAlpha = 1;
+  }
+  ctx.fillStyle = ink("--panel"); ctx.beginPath(); ctx.arc(qx, qy, 8, 0, 7); ctx.fill();
+  ctx.strokeStyle = ink("--text"); ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.arc(qx, qy, 5.5, 0, 7); ctx.stroke();
+}
+
+function animateMap() {
+  cancelAnimationFrame(map.frame);
+  const tick = (now) => {
+    drawMap(now);
+    const settling = now - map.started < 250 + map.sources.length * 140 + 500;
+    if (!still && (map.busy || settling)) map.frame = requestAnimationFrame(tick);
+  };
+  map.frame = requestAnimationFrame(tick);
+}
+
+function showOnMap(message) {
+  const placed = message.map && message.map.question;
+  $("map-wrap").hidden = !placed || !map.points.length;
+  if ($("map-wrap").hidden) return;
+  map.question = message.map.question;
+  map.sources = message.sources.map((s, i) => ({ ...s, xy: message.map.sources[i] }));
+  map.started = performance.now();
+  animateMap();
+}
+
+$("map").addEventListener("mousemove", (event) => {
+  const { at } = mapGeometry(), box = $("map").getBoundingClientRect();
+  const mx = event.clientX - box.left, my = event.clientY - box.top;
+  const near = (xy, reach) => { const [x, y] = at(xy); return Math.hypot(x - mx, y - my) <= reach; };
+  let text = null, where = null;
+  const source = map.sources.find((s) => s.xy && near(s.xy, 12));
+  if (source) {
+    text = `[${source.n}] ${baseName(source.source)}` + (source.location ? ` · ${source.location}` : "");
+    where = at(source.xy);
+  } else if (map.question && near(map.question, 12)) {
+    text = "Your question"; where = at(map.question);
+  } else {
+    let best = 64;  // squared pixels
+    for (const point of map.points) {
+      const [x, y] = at(point), d = (x - mx) ** 2 + (y - my) ** 2;
+      if (d < best) { best = d; text = `Passage in ${map.groups[point[2]]}`; where = [x, y]; }
+    }
+  }
+  const tip = $("tip");
+  tip.hidden = !text;
+  if (text) { tip.textContent = text; tip.style.left = `${where[0]}px`; tip.style.top = `${where[1]}px`; }
+});
+$("map").addEventListener("mouseleave", () => { $("tip").hidden = true; });
+addEventListener("resize", () => { if (!$("map-wrap").hidden) drawMap(performance.now()); });
+
+const live = { tokens: 0, first: 0, thinkingStart: 0 };
+
+function liveStats() {
+  if (!live.tokens) return;
+  const elapsed = (performance.now() - live.first) / 1000;
+  const rate = live.tokens > 1 && elapsed > 0 ? ` · ${((live.tokens - 1) / elapsed).toFixed(0)} per second` : "";
+  $("stats").textContent = `${live.tokens} pieces written${rate}`;
+}
+
+function finalStats(m) {
+  if (!m.output_tokens) return;
+  const parts = [`${m.output_tokens.toLocaleString()} tokens written`];
+  if (m.generation_seconds) parts.push(`${(m.output_tokens / m.generation_seconds).toFixed(0)} per second`);
+  if (m.prompt_tokens) parts.push(`${m.prompt_tokens.toLocaleString()} tokens of your documents read`);
+  if (m.load_seconds >= 1) parts.push(`${m.load_seconds.toFixed(1)} s loading the model`);
+  $("stats").textContent = parts.join(" · ");
+}
+
+// The raw reasoning is long and repetitive, so the page shows only the line the model
+// is on right now, lights up each passage on the map as the model mentions it, and
+// ends with a one-line summary. The full text stays available, folded away.
+function mentionedPassages(text) {
+  const counts = new Map();
+  for (const match of text.matchAll(/\[(\d+)\]|\bexcerpt\s+(\d+)\b/gi)) {
+    const n = Number(match[1] || match[2]);
+    if (map.sources.some((s) => s.n === n)) counts.set(n, (counts.get(n) || 0) + 1);
+  }
+  return counts;
+}
+
+function addThinking(text) {
+  if ($("thinking-block").hidden) {
+    $("thinking-block").hidden = false;
+    live.thinkingStart = performance.now();
+    $("thought").className = "live";
+  }
+  const box = $("thinking");
+  box.textContent += text;
+  const lines = box.textContent.split("\n").map((l) => l.replace(/^[\s*\-#>]+/, "").trim());
+  $("thought").textContent = lines.filter(Boolean).pop() || "Thinking…";
+
+  const counts = mentionedPassages(box.textContent);
+  for (const source of map.sources) {
+    const seen = counts.get(source.n) || 0;
+    if (seen > (source.mentions || 0)) source.pulse = performance.now();
+    source.mentions = seen;
+  }
+}
+
+function endThinking() {
+  if (!live.thinkingStart) return;
+  const took = seconds(Math.round(performance.now() - live.thinkingStart));
+  const looked = map.sources.filter((s) => s.mentions).map((s) => s.n);
+  const list = looked.length > 1
+    ? `${looked.slice(0, -1).join(", ")} and ${looked.at(-1)}` : String(looked[0]);
+  $("thought").textContent = `Thought for ${took}` + (looked.length
+    ? `, weighing passage${looked.length > 1 ? "s" : ""} ${list}.` : ".");
+  $("thought").className = "summary";
+  live.thinkingStart = 0;
+}
+
+function addToken(message) {
+  endThinking();
+  const piece = el("span", message.text);
+  if (message.p != null) {
+    piece.style.setProperty("--doubt", (1 - message.p).toFixed(3));
+    piece.title = `The model rated this choice ${Math.round(message.p * 100)}% likely`;
+  }
+  $("answer").append(piece);
+}
 
 function showFiles(files) {
   $("files-block").hidden = !files.length;
@@ -248,12 +541,23 @@ $("ask").addEventListener("submit", async (event) => {
   answer.classList.remove("error");
   showSources([]);
   showFiles([]);
+  resetSteps();
+  $("stats").textContent = "";
+  $("thinking").textContent = "";
+  $("thought").textContent = "";
+  $("thinking-block").hidden = true;
+  $("map-wrap").hidden = true;
+  Object.assign(live, { tokens: 0, first: 0, thinkingStart: 0 });
+  map.busy = true;
 
   try {
     const response = await fetch("/ask", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ question, stream: true, model: $("model").value || null }),
+      body: JSON.stringify({
+        question, stream: true, model: $("model").value || null,
+        think: !$("think").disabled && $("think").checked,
+      }),
     });
     if (!response.ok) return fail(await errorText(response));
 
@@ -273,9 +577,18 @@ $("ask").addEventListener("submit", async (event) => {
           $("answer-heading").textContent = `Answer · ${used ? used.label : message.model}`;
           showSources(message.sources);
           showFiles(message.files || []);
+          showOnMap(message);
         }
-        else if (message.type === "token") answer.textContent += message.text;
+        else if (message.type === "step") showStep(message);
+        else if (message.type === "thinking") addThinking(message.text);
+        else if (message.type === "token") addToken(message);
+        else if (message.type === "stats") finalStats(message);
         else if (message.type === "error") fail(message.message);
+        if (message.type === "token" || message.type === "thinking") {
+          live.tokens += 1;
+          if (live.tokens === 1) live.first = performance.now();
+          liveStats();
+        }
       }
       if (done) break;
     }
@@ -283,7 +596,15 @@ $("ask").addEventListener("submit", async (event) => {
     fail("The connection to the server was lost.");
   } finally {
     $("send").disabled = false;
+    map.busy = false;
+    endThinking();
+    document.querySelectorAll(".step.active").forEach((box) => box.classList.remove("active"));
+    if (!$("map-wrap").hidden) drawMap(performance.now());
   }
+});
+
+$("confidence").addEventListener("change", () => {
+  $("answer").classList.toggle("confidence", $("confidence").checked);
 });
 
 $("question").addEventListener("keydown", (event) => {
@@ -317,6 +638,7 @@ $("files").addEventListener("change", async (event) => {
   }
   event.target.value = "";
   refresh();
+  loadMap();
 });
 
 if (location.protocol === "file:") {
@@ -325,10 +647,11 @@ if (location.protocol === "file:") {
     "This page was opened as a file, so it cannot reach the app. Start it with " +
     '"docs-rag serve" and open http://127.0.0.1:8000 instead.';
   $("status").classList.add("bad");
-  for (const id of ["question", "send", "model", "files"]) $(id).disabled = true;
+  for (const id of ["question", "send", "model", "files", "think", "confidence"]) $(id).disabled = true;
 } else {
   refresh();
   loadModels();
+  loadMap();
 }
 </script>
 </body>

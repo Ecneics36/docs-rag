@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -22,7 +23,7 @@ from .files import (
     select,
 )
 from .models import ChatBackend, ModelRegistry, ModelSpec
-from .ollama import Embedder, LLMError, Message
+from .ollama import ChatEvent, Embedder, LLMError
 from .parsers import ParseError, is_supported, parse, suffix_for_content_type
 from .store import ChunkInput, Hit, Store
 
@@ -53,11 +54,36 @@ class IngestResult:
 
 
 @dataclass(frozen=True)
+class Step:
+    """Progress through one stage of answering, with how long it took."""
+
+    name: str  # "embed" | "search" | "plan" | "generate"
+    state: str  # "start" | "done"
+    ms: int | None = None
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class Context:
+    """What the answer is built from. Sent once, before the model starts writing."""
+
+    model: ModelSpec
+    sources: list[Hit]
+    files: list[FileInfo]  # from a file lookup, if one ran
+    # Positions on the library map (see Store.projection): the question, then each source.
+    question_xy: tuple[float, float] | None = None
+    source_xy: list[tuple[float, float] | None] = field(default_factory=list)
+
+
+AskEvent = Step | Context | ChatEvent
+
+
+@dataclass(frozen=True)
 class Answer:
     answer: str
     sources: list[Hit]
     model: ModelSpec
-    files: list[FileInfo] = field(default_factory=list)  # from a file lookup, if one ran
+    files: list[FileInfo] = field(default_factory=list)
 
 
 class RagService:
@@ -181,21 +207,64 @@ class RagService:
             return None
         return query if query.about_files else None
 
-    def _prepare(
-        self, backend: ChatBackend, question: str, top_k: int | None
-    ) -> tuple[list[Hit], list[FileInfo], list[Message]] | None:
-        """Everything the answer is built from, or None when nothing is indexed."""
+    def ask_events(
+        self,
+        question: str,
+        top_k: int | None = None,
+        model: str | None = None,
+        think: bool | None = None,
+    ) -> Iterator[AskEvent]:
+        """Answer a question as a stream of what is actually happening: each stage
+        with its timing, the context that was gathered, then the model's reasoning
+        (if it exposes any) and answer, piece by piece, and final statistics."""
+        spec, backend = self.models.get(model)
         documents = self.store.list_documents()
         if not documents:
-            return None
-        hits = self.search(question, top_k)
+            yield Context(spec, [], [])
+            yield ChatEvent("text", NO_DOCUMENTS_ANSWER)
+            return
+
+        def timed(name: str, started: float, detail: str) -> Step:
+            return Step(name, "done", round((time.perf_counter() - started) * 1000), detail)
+
+        yield Step("embed", "start")
+        started = time.perf_counter()
+        self.store.check_model(self.embedder.embed_model)
+        vector = self.embedder.embed([self.settings.embed_query_prefix + question])[0]
+        yield timed("embed", started, f"Turned the question into {len(vector)} numbers")
+
+        yield Step("search", "start")
+        started = time.perf_counter()
+        hits = self.store.search(vector, top_k or self.settings.top_k)
+        projection = self.store.projection()
+        passages = sum(d.chunk_count for d in documents)
+        yield timed(
+            "search",
+            started,
+            f"Compared it with {passages:,} passages from {len(documents):,} files",
+        )
+
+        yield Step("plan", "start")
+        started = time.perf_counter()
         root, files = describe_files(documents)
         facts = render_overview(root, files)
         listed: list[FileInfo] = []
+        detail = "Not a question about the files themselves"
         if query := self._plan(backend, question):
             listing = select(files, query)
             listed = listing.items
             facts += "\n\n" + render_listing(listing)
+            detail = f"Looked up files: {listing.matches:,} match"
+        yield timed("plan", started, detail)
+
+        yield Context(
+            model=spec,
+            sources=hits,
+            files=listed,
+            question_xy=projection.place(vector) if projection else None,
+            source_xy=[projection.position(h.chunk_id) if projection else None for h in hits],
+        )
+
         excerpts = "\n\n".join(
             f"[{n}] {hit.source}" + (f" ({hit.location})" if hit.location else "") + f"\n{hit.text}"
             for n, hit in enumerate(hits, start=1)
@@ -205,28 +274,27 @@ class RagService:
             {"role": "system", "content": _SYSTEM_PROMPT},
             {"role": "user", "content": content},
         ]
-        return hits, listed, messages
+        yield Step("generate", "start")
+        started = time.perf_counter()
+        yield from backend.chat_events(messages, think)
+        yield timed("generate", started, "")
 
-    def ask(self, question: str, top_k: int | None = None, model: str | None = None) -> Answer:
-        spec, backend = self.models.get(model)  # before retrieval: a bad model id fails fast
-        prepared = self._prepare(backend, question, top_k)
-        if prepared is None:
-            return Answer(NO_DOCUMENTS_ANSWER, [], spec)
-        hits, files, messages = prepared
-        return Answer(backend.chat(messages), hits, spec, files)
-
-    def ask_stream(
-        self, question: str, top_k: int | None = None, model: str | None = None
-    ) -> tuple[Answer, Iterator[str]]:
-        """Retrieve and plan first (so their errors surface before any output), then
-        stream. The returned Answer carries the sources, files and model; its text is
-        empty and arrives through the iterator."""
-        spec, backend = self.models.get(model)
-        prepared = self._prepare(backend, question, top_k)
-        if prepared is None:
-            return Answer("", [], spec), iter([NO_DOCUMENTS_ANSWER])
-        hits, files, messages = prepared
-        return Answer("", hits, spec, files), backend.chat_stream(messages)
+    def ask(
+        self,
+        question: str,
+        top_k: int | None = None,
+        model: str | None = None,
+        think: bool | None = None,
+    ) -> Answer:
+        context: Context | None = None
+        text: list[str] = []
+        for event in self.ask_events(question, top_k, model, think):
+            if isinstance(event, Context):
+                context = event
+            elif isinstance(event, ChatEvent) and event.kind == "text":
+                text.append(event.text)
+        assert context is not None
+        return Answer("".join(text), context.sources, context.model, context.files)
 
     def health(self) -> dict:
         """Ollama's state for what always runs on it: embeddings, and the default
