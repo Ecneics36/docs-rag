@@ -20,9 +20,7 @@ def make_pdf(pages: list[str]) -> bytes:
                 f"/Resources << /Font << /F1 3 0 R >> >> /Contents {page_ids[i] + 1} 0 R >>"
             ).encode()
         )
-        objects.append(
-            f"<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"\nendstream"
-        )
+        objects.append(f"<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"\nendstream")
 
     out = BytesIO()
     out.write(b"%PDF-1.4\n")

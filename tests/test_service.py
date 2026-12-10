@@ -1,5 +1,8 @@
 from pathlib import Path
 
+import pytest
+
+from docs_rag.ollama import LLMError
 from docs_rag.service import RagService
 
 
@@ -47,3 +50,50 @@ def test_embedding_prefixes_are_applied(settings, embedder, chats, tmp_path):
     service.search("hello")
     assert embedder.embedded == ["doc: hello world", "query: hello"]
     store.close()
+
+
+def test_ingest_file_records_size_and_modified_time(service: RagService, tmp_path: Path):
+    import os
+
+    path = tmp_path / "note.txt"
+    path.write_text("hello there")
+    os.utime(path, (1_700_000_000, 1_700_000_000))
+
+    service.ingest_file(path)
+    doc = service.store.list_documents()[0]
+    assert (doc.size_bytes, doc.modified_at) == (11, "2023-11-14T22:13:20+00:00")
+
+
+def test_reingest_fills_in_file_facts_without_re_embedding(service: RagService, embedder, tmp_path):
+    path = tmp_path / "note.txt"
+    path.write_text("hello there")
+    # As if indexed before file facts were recorded.
+    service.ingest(str(path.resolve()), path.read_bytes())
+    service.store.set_file_facts(service.store.list_documents()[0].id, None, None)
+    embedded = len(embedder.embedded)
+
+    result = service.ingest_file(path)
+
+    assert result.status == "unchanged" and len(embedder.embedded) == embedded
+    doc = service.store.list_documents()[0]
+    assert doc.size_bytes == 11 and doc.modified_at is not None
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [
+        LLMError("model does not support structured output"),
+        ValueError("not json"),
+        {"about_files": "maybe", "sort_by": "vibes"},
+        {"unexpected": 1},
+    ],
+)
+def test_a_failed_or_invalid_plan_still_answers(service: RagService, chats, plan):
+    service.ingest("a.txt", b"hello world")
+    chats["small"].plan = plan
+
+    answer = service.ask("Which is the largest file?")
+
+    assert answer.answer == "The answer is 42 [1]." and answer.files == []
+    prompt = chats["small"].calls[-1][-1]["content"]
+    assert "The library has 1 files: 1 txt." in prompt and "File lookup" not in prompt

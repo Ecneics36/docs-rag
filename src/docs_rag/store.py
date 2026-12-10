@@ -54,6 +54,9 @@ class Document:
     sha256: str
     chunk_count: int
     added_at: str
+    size_bytes: int | None = None  # original file; None if indexed before sizes were recorded
+    modified_at: str | None = None  # ISO instant the file was last modified, when known
+    pages: int | None = None  # highest page number that has text (PDFs)
 
 
 @dataclass(frozen=True)
@@ -80,9 +83,18 @@ class Store:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._conn.executescript(_SCHEMA)
+        self._migrate()
         self._lock = threading.RLock()
         self._cache: tuple[list[int], np.ndarray] | None = None
         self._cache_version = -1
+
+    def _migrate(self) -> None:
+        """Add columns introduced after an index was first created."""
+        existing = {row["name"] for row in self._conn.execute("PRAGMA table_info(documents)")}
+        for column, kind in (("size_bytes", "INTEGER"), ("modified_at", "TEXT")):
+            if column not in existing:
+                with self._conn:
+                    self._conn.execute(f"ALTER TABLE documents ADD COLUMN {column} {kind}")
 
     def close(self) -> None:
         with self._lock:
@@ -113,20 +125,51 @@ class Store:
     @staticmethod
     def _document(row: sqlite3.Row) -> Document:
         return Document(
-            row["id"], row["source"], row["sha256"], row["chunk_count"], row["added_at"]
+            id=row["id"],
+            source=row["source"],
+            sha256=row["sha256"],
+            chunk_count=row["chunk_count"],
+            added_at=row["added_at"],
+            size_bytes=row["size_bytes"],
+            modified_at=row["modified_at"],
+            pages=row["pages"],
         )
+
+    # Page count comes from the chunks' "page N" locations, so it needs no column and
+    # is right for documents indexed before file facts were recorded.
+    _SELECT_DOCUMENTS = """
+        SELECT d.*, (
+            SELECT MAX(CAST(substr(c.location, 6) AS INTEGER)) FROM chunks c
+            WHERE c.document_id = d.id AND c.location LIKE 'page %'
+        ) AS pages
+        FROM documents d
+    """
 
     def list_documents(self) -> list[Document]:
         with self._lock:
-            rows = self._conn.execute("SELECT * FROM documents ORDER BY source").fetchall()
+            rows = self._conn.execute(self._SELECT_DOCUMENTS + "ORDER BY d.source").fetchall()
         return [self._document(r) for r in rows]
+
+    def count_documents(self) -> int:
+        with self._lock:
+            return self._conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
 
     def get_by_source(self, source: str) -> Document | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM documents WHERE source = ?", (source,)
+                self._SELECT_DOCUMENTS + "WHERE d.source = ?", (source,)
             ).fetchone()
         return self._document(row) if row else None
+
+    def set_file_facts(
+        self, document_id: int, size_bytes: int | None, modified_at: str | None
+    ) -> None:
+        """Record a file's size and modified time without re-indexing its text."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE documents SET size_bytes = ?, modified_at = ? WHERE id = ?",
+                (size_bytes, modified_at, document_id),
+            )
 
     def put_document(
         self,
@@ -135,6 +178,8 @@ class Store:
         chunks: list[ChunkInput],
         embeddings: np.ndarray,
         embed_model: str,
+        size_bytes: int | None = None,
+        modified_at: str | None = None,
     ) -> tuple[Document, bool]:
         """Insert a document, replacing any existing one with the same source.
 
@@ -161,8 +206,10 @@ class Store:
             )
             added_at = datetime.now(UTC).isoformat(timespec="seconds")
             document_id = self._conn.execute(
-                "INSERT INTO documents (source, sha256, chunk_count, added_at) VALUES (?, ?, ?, ?)",
-                (source, sha256, len(chunks), added_at),
+                "INSERT INTO documents "
+                "(source, sha256, chunk_count, added_at, size_bytes, modified_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (source, sha256, len(chunks), added_at, size_bytes, modified_at),
             ).lastrowid
             self._conn.executemany(
                 "INSERT INTO chunks (document_id, ordinal, location, text, embedding) "
@@ -173,7 +220,9 @@ class Store:
                 ],
             )
             self._cache = None
-        return Document(document_id, source, sha256, len(chunks), added_at), replaced
+        stored = self.get_by_source(source)
+        assert stored is not None
+        return stored, replaced
 
     def delete_document(self, document_id: int) -> bool:
         with self._lock, self._conn:

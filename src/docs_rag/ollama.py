@@ -127,6 +127,18 @@ class OllamaClient:
             raise self._fail(exc, model) from exc
         return response.json()["message"]["content"]
 
+    def chat_json(self, model: str, messages: list[Message], schema: dict) -> dict:
+        """One reply constrained to `schema` (Ollama structured output), parsed."""
+        body = self._chat_body(model, messages, stream=False, think=False)
+        body["format"] = schema
+        body["options"] = {**body["options"], "temperature": 0}
+        try:
+            response = self._http.post("/api/chat", json=body)
+            response.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise self._fail(exc, model) from exc
+        return json.loads(response.json()["message"]["content"])
+
     def chat_stream(
         self, model: str, messages: list[Message], think: bool = False
     ) -> Iterator[str]:

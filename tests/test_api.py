@@ -102,7 +102,8 @@ def test_delete(client):
 
 def test_ask_with_empty_index_does_not_call_the_model(client, chats, embedder):
     body = client.post("/ask", json={"question": "anything?"}).json()
-    assert body == {"answer": NO_DOCUMENTS_ANSWER, "model": "small", "sources": []}
+    assert body == {"answer": NO_DOCUMENTS_ANSWER, "model": "small", "files": [], "sources": []}
+    assert chats["small"].plan_calls == []
     assert chats["small"].calls == [] and embedder.embedded == []
     assert client.post("/search", json={"query": "anything"}).json() == []
 
@@ -188,6 +189,43 @@ def test_ask_with_a_chosen_model(client, chats):
     events = [json.loads(line) for line in response.text.splitlines()]
     assert events[0]["model"] == "hosted"
     assert "".join(e["text"] for e in events if e["type"] == "token") == "Hosted says 42 [1]."
+
+
+def test_file_question_returns_the_files_that_were_looked_up(client, chats):
+    _upload(client, {"small.txt": b"tiny", "big.txt": b"x" * 5000, "notes.md": b"# hi there"})
+    chats["small"].plan = {
+        "about_files": True,
+        "sort_by": "size",
+        "descending": True,
+        "limit": 2,
+    }
+
+    body = client.post("/ask", json={"question": "Which is the largest file?"}).json()
+    assert [(f["name"], f["size_bytes"], f["type"]) for f in body["files"]] == [
+        ("big.txt", 5000, "txt"),
+        ("notes.md", 10, "md"),
+    ]
+    prompt = chats["small"].calls[-1][-1]["content"]
+    assert "The library has 3 files: 2 txt, 1 md." in prompt
+    assert "File lookup (all files): 3 files match" in prompt
+    assert "- big.txt | txt | 4.9 KB" in prompt
+    assert prompt.index("File facts:") < prompt.index("Excerpts:") < prompt.index("Question:")
+
+    response = client.post("/ask", json={"question": "largest?", "stream": True})
+    opening = json.loads(response.text.splitlines()[0])
+    assert [f["name"] for f in opening["files"]] == ["big.txt", "notes.md"]
+
+    documents = {d["source"]: d for d in client.get("/documents").json()}
+    assert documents["big.txt"]["size_bytes"] == 5000
+    assert documents["big.txt"]["modified_at"] is None  # uploads carry no file date
+
+
+def test_content_question_gets_the_overview_but_no_lookup(client, chats):
+    _upload(client, DOCS)
+    body = client.post("/ask", json={"question": "What causes tides?"}).json()
+    assert body["files"] == []
+    prompt = chats["small"].calls[-1][-1]["content"]
+    assert "The library has 3 files" in prompt and "File lookup" not in prompt
 
 
 def test_unknown_model_is_rejected_before_any_work(client, chats, embedder):

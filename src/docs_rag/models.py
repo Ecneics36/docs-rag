@@ -77,6 +77,10 @@ def read_secret(name: str) -> str | None:
 class ChatBackend(Protocol):
     def chat(self, messages: list[Message]) -> str: ...
 
+    def structured(self, messages: list[Message], schema: dict) -> dict:
+        """A reply constrained to a JSON schema, parsed. Raises ValueError if it is not JSON."""
+        ...
+
     def chat_stream(self, messages: list[Message]) -> Iterator[str]: ...
 
 
@@ -92,6 +96,10 @@ class OllamaChat:
     def chat(self, messages: list[Message]) -> str:
         self._client.unload_others(self._model, self._siblings)
         return self._client.chat(self._model, messages, self._think)
+
+    def structured(self, messages: list[Message], schema: dict) -> dict:
+        self._client.unload_others(self._model, self._siblings)
+        return self._client.chat_json(self._model, messages, schema)
 
     def chat_stream(self, messages: list[Message]) -> Iterator[str]:
         self._client.unload_others(self._model, self._siblings)
@@ -158,6 +166,22 @@ class OpenAIChat:
         except httpx.HTTPError as exc:
             raise self._fail(exc) from exc
         return response.json()["choices"][0]["message"]["content"] or ""
+
+    def structured(self, messages: list[Message], schema: dict) -> dict:
+        headers = self._headers()
+        body = self._body(messages, False) | {
+            "temperature": 0,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "reply", "schema": schema},
+            },
+        }
+        try:
+            response = self._http.post("/chat/completions", json=body, headers=headers)
+            response.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise self._fail(exc) from exc
+        return json.loads(response.json()["choices"][0]["message"]["content"] or "")
 
     def chat_stream(self, messages: list[Message]) -> Iterator[str]:
         headers = self._headers()

@@ -92,6 +92,10 @@
   <section id="result" hidden>
     <h2 id="answer-heading">Answer</h2>
     <div id="answer" aria-live="polite"></div>
+    <div id="files-block" hidden>
+      <h2>Files looked up</h2>
+      <ul class="docs" id="files-found"></ul>
+    </div>
     <div id="sources-block" hidden>
       <h2>Sources</h2>
       <ol id="sources"></ol>
@@ -118,6 +122,14 @@ const el = (tag, text, cls) => {
   return node;
 };
 const baseName = (source) => source.split("/").pop() || source;
+const formatSize = (bytes) => {
+  if (bytes == null) return "size unknown";
+  if (bytes < 1024) return `${bytes} bytes`;
+  const units = ["KB", "MB", "GB"];
+  let value = bytes / 1024, unit = 0;
+  while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit += 1; }
+  return `${value.toFixed(1)} ${units[unit]}`;
+};
 
 async function errorText(response) {
   try {
@@ -149,7 +161,7 @@ async function refresh() {
     list.replaceChildren(...docs.map((d) => {
       const item = el("li", baseName(d.source));
       item.title = d.source;
-      item.append(el("span", `${d.chunks} chunk${d.chunks === 1 ? "" : "s"}`));
+      item.append(el("span", formatSize(d.size_bytes)));
       return item;
     }));
     if (!docs.length) list.append(el("li", "Nothing indexed yet. Add files to get started.", "note"));
@@ -166,7 +178,7 @@ function describeModel() {
   const note = $("model-note");
   note.textContent = !chosen ? ""
     : chosen.destination
-      ? `Hosted: your question and the matching excerpts are sent to ${chosen.destination}.`
+      ? `Hosted: your question, file names and matching excerpts are sent to ${chosen.destination}.`
       : "Runs on this Mac. Nothing leaves it.";
   note.classList.toggle("hosted", Boolean(chosen && chosen.destination));
 }
@@ -196,6 +208,18 @@ $("model").addEventListener("change", () => {
   describeModel();
 });
 
+function showFiles(files) {
+  $("files-block").hidden = !files.length;
+  $("files-found").replaceChildren(...files.map((f) => {
+    const item = el("li", f.folder ? `${f.name} · ${f.folder}` : f.name);
+    const facts = [formatSize(f.size_bytes)];
+    if (f.pages) facts.push(`${f.pages} pages`);
+    if (f.modified_at) facts.push(new Date(f.modified_at).toLocaleDateString());
+    item.append(el("span", facts.join(" · ")));
+    return item;
+  }));
+}
+
 function showSources(sources) {
   $("sources-block").hidden = !sources.length;
   $("sources").replaceChildren(...sources.map((s) => {
@@ -223,6 +247,7 @@ $("ask").addEventListener("submit", async (event) => {
   answer.textContent = "";
   answer.classList.remove("error");
   showSources([]);
+  showFiles([]);
 
   try {
     const response = await fetch("/ask", {
@@ -247,6 +272,7 @@ $("ask").addEventListener("submit", async (event) => {
           const used = models.find((m) => m.id === message.model);
           $("answer-heading").textContent = `Answer · ${used ? used.label : message.model}`;
           showSources(message.sources);
+          showFiles(message.files || []);
         }
         else if (message.type === "token") answer.textContent += message.text;
         else if (message.type === "error") fail(message.message);

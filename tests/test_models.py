@@ -283,3 +283,30 @@ def test_unload_failure_does_not_block_the_answer():
     ollama._http = httpx.Client(base_url=ollama.base_url, transport=httpx.MockTransport(handler))
     assert ollama.unload_others("a", ["b"]) == []
     assert ollama.chat("a", MESSAGES) == "ok"
+
+
+def test_structured_output_requests_a_schema_from_both_providers(monkeypatch):
+    monkeypatch.setenv(KEY_ENV, "secret")
+    schema = {"type": "object", "properties": {"about_files": {"type": "boolean"}}}
+    seen = {}
+
+    def openai(request: httpx.Request) -> httpx.Response:
+        seen["openai"] = json.loads(request.content)
+        content = json.dumps({"about_files": True})
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    assert _chat(openai).structured(MESSAGES, schema) == {"about_files": True}
+    assert seen["openai"]["response_format"]["json_schema"]["schema"] == schema
+    assert seen["openai"]["temperature"] == 0
+
+    def ollama_handler(request: httpx.Request) -> httpx.Response:
+        seen["ollama"] = json.loads(request.content)
+        return httpx.Response(200, json={"message": {"content": '{"about_files": false}'}})
+
+    ollama = OllamaClient("http://localhost:11434", "embed")
+    ollama._http = httpx.Client(
+        base_url=ollama.base_url, transport=httpx.MockTransport(ollama_handler)
+    )
+    assert ollama.chat_json("m", MESSAGES, schema) == {"about_files": False}
+    assert seen["ollama"]["format"] == schema and seen["ollama"]["think"] is False
+    assert seen["ollama"]["stream"] is False and seen["ollama"]["options"]["temperature"] == 0

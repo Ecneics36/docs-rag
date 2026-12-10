@@ -98,3 +98,60 @@ def test_empty_index_accepts_a_new_model(store):
     store.reset()
     assert store.embed_model() is None
     assert store.list_documents() == []
+
+
+def test_file_facts_and_page_count(store):
+    chunks = [ChunkInput("a", "page 1"), ChunkInput("b", "page 2"), ChunkInput("c", "page 12")]
+    doc, _ = store.put_document(
+        "a.pdf",
+        "sha",
+        chunks,
+        np.eye(3, dtype=np.float32),
+        "m",
+        size_bytes=1234,
+        modified_at="2024-01-02T03:04:05+00:00",
+    )
+    assert (doc.size_bytes, doc.modified_at, doc.pages) == (1234, "2024-01-02T03:04:05+00:00", 12)
+
+    plain, _ = _put(store, "b.txt", [[1, 0, 0]])
+    store.put_document("c.txt", "sha", [ChunkInput("x")], np.eye(1, 3, dtype=np.float32), "m")
+    assert (plain.size_bytes, plain.modified_at) == (None, None)
+    assert store.get_by_source("c.txt").pages is None
+
+    store.set_file_facts(plain.id, 9, "2025-05-05T00:00:00+00:00")
+    assert store.get_by_source("b.txt").size_bytes == 9
+    assert store.count_documents() == 3
+
+
+def test_index_created_before_file_facts_is_upgraded(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "index.sqlite3"
+    old = sqlite3.connect(path)
+    old.executescript("""
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE documents (id INTEGER PRIMARY KEY, source TEXT NOT NULL UNIQUE,
+            sha256 TEXT NOT NULL, chunk_count INTEGER NOT NULL, added_at TEXT NOT NULL);
+        CREATE TABLE chunks (id INTEGER PRIMARY KEY,
+            document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+            ordinal INTEGER NOT NULL, location TEXT, text TEXT NOT NULL, embedding BLOB NOT NULL);
+        INSERT INTO documents VALUES (1, 'old.pdf', 'sha', 1, '2026-01-01T00:00:00+00:00');
+    """)
+    old.execute(
+        "INSERT INTO chunks VALUES (1, 1, 0, 'page 3', 'text', ?)",
+        (np.array([1, 0, 0], dtype=np.float32).tobytes(),),
+    )
+    old.commit()
+    old.close()
+
+    for _ in range(2):  # opening twice must not fail on the already-added columns
+        s = Store(path)
+        doc = s.list_documents()[0]
+        assert (doc.source, doc.size_bytes, doc.modified_at, doc.pages) == (
+            "old.pdf",
+            None,
+            None,
+            3,
+        )
+        assert [h.source for h in s.search(np.array([1, 0, 0], dtype=np.float32), 1)] == ["old.pdf"]
+        s.close()

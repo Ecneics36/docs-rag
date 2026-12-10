@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .config import Settings
+from .files import FileInfo
 from .models import UnknownModel, build_registry
 from .ollama import LLMError, OllamaClient
 from .parsers import ParseError
@@ -26,6 +27,9 @@ class DocumentOut(BaseModel):
     source: str
     chunks: int
     added_at: str
+    size_bytes: int | None
+    modified_at: str | None
+    pages: int | None
 
 
 class IngestOut(BaseModel):
@@ -70,10 +74,36 @@ class ModelOut(BaseModel):
     unavailable_reason: str | None
 
 
+class FileOut(BaseModel):
+    document_id: int
+    name: str
+    folder: str
+    type: str
+    size_bytes: int | None
+    modified_at: str | None
+    pages: int | None
+
+
 class AnswerOut(BaseModel):
     answer: str
     model: str
+    files: list[FileOut]  # the files a lookup listed, when the question was about files
     sources: list[SourceOut]
+
+
+def _files(files: list[FileInfo]) -> list[FileOut]:
+    return [
+        FileOut(
+            document_id=f.document_id,
+            name=f.name,
+            folder=f.folder,
+            type=f.type,
+            size_bytes=f.size_bytes,
+            modified_at=f.modified_at,
+            pages=f.pages,
+        )
+        for f in files
+    ]
 
 
 def _sources(hits: list[Hit]) -> list[SourceOut]:
@@ -140,7 +170,7 @@ def create_app(service: RagService | None = None) -> FastAPI:
         return {
             "status": "ok" if ok else "degraded",
             "ollama": ollama,
-            "documents": len(service.store.list_documents()),
+            "documents": service.store.count_documents(),
         }
 
     @app.get("/models", response_model=list[ModelOut])
@@ -151,7 +181,15 @@ def create_app(service: RagService | None = None) -> FastAPI:
     @app.get("/documents", response_model=list[DocumentOut])
     def list_documents(request: Request):
         return [
-            DocumentOut(id=d.id, source=d.source, chunks=d.chunk_count, added_at=d.added_at)
+            DocumentOut(
+                id=d.id,
+                source=d.source,
+                chunks=d.chunk_count,
+                added_at=d.added_at,
+                size_bytes=d.size_bytes,
+                modified_at=d.modified_at,
+                pages=d.pages,
+            )
             for d in svc(request).store.list_documents()
         ]
 
@@ -219,14 +257,22 @@ def create_app(service: RagService | None = None) -> FastAPI:
         if not body.stream:
             answer = service.ask(body.question, body.top_k, body.model)
             return AnswerOut(
-                answer=answer.answer, model=answer.model.id, sources=_sources(answer.sources)
+                answer=answer.answer,
+                model=answer.model.id,
+                files=_files(answer.files),
+                sources=_sources(answer.sources),
             )
 
-        spec, hits, tokens = service.ask_stream(body.question, body.top_k, body.model)
+        context, tokens = service.ask_stream(body.question, body.top_k, body.model)
 
         def events() -> Iterator[str]:
-            sources = [s.model_dump() for s in _sources(hits)]
-            yield json.dumps({"type": "sources", "model": spec.id, "sources": sources}) + "\n"
+            opening = {
+                "type": "sources",
+                "model": context.model.id,
+                "files": [f.model_dump() for f in _files(context.files)],
+                "sources": [s.model_dump() for s in _sources(context.sources)],
+            }
+            yield json.dumps(opening) + "\n"
             try:
                 for token in tokens:
                     yield json.dumps({"type": "token", "text": token}) + "\n"

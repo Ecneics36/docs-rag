@@ -39,9 +39,18 @@ class FakeEmbedder:
 
 
 class FakeChat:
-    def __init__(self, reply: str = "The answer is 42 [1]."):
+    def __init__(self, reply: str = "The answer is 42 [1].", plan: dict | Exception | None = None):
         self.reply = reply
+        self.plan = {"about_files": False} if plan is None else plan
         self.calls: list[list[dict]] = []
+        self.plan_calls: list[list[dict]] = []
+
+    def structured(self, messages: list[dict], schema: dict) -> dict:
+        self.plan_calls.append(messages)
+        assert schema["properties"]["about_files"]["type"] == "boolean"
+        if isinstance(self.plan, Exception):
+            raise self.plan
+        return self.plan
 
     def chat(self, messages: list[dict]) -> str:
         self.calls.append(messages)

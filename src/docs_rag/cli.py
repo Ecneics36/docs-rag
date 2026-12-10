@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 from .api import build_service
+from .files import format_size
 from .models import ModelsFileError, UnknownModel
 from .ollama import LLMError
 from .parsers import ParseError
@@ -40,15 +41,21 @@ def _ingest(service: RagService, paths: list[str]) -> int:
 
 
 def _ask(service: RagService, question: str, top_k: int | None, model: str | None) -> int:
-    spec, hits, tokens = service.ask_stream(question, top_k, model)
+    context, tokens = service.ask_stream(question, top_k, model)
+    spec = context.model
     if spec.destination:
         print(f"[{spec.label or spec.id}: excerpts are sent to {spec.destination}]\n")
     for token in tokens:
         print(token, end="", flush=True)
     print()
-    if hits:
+    if context.files:
+        print("\nFiles looked up:")
+        for f in context.files:
+            where = f"  ({f.folder})" if f.folder else ""
+            print(f"  {f.name}{where}  {format_size(f.size_bytes)}")
+    if context.sources:
         print("\nSources:")
-        for n, hit in enumerate(hits, start=1):
+        for n, hit in enumerate(context.sources, start=1):
             where = f" ({hit.location})" if hit.location else ""
             print(f"  [{n}] {hit.source}{where}  score {hit.score:.2f}")
     return 0
@@ -114,7 +121,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "list":
             documents = service.store.list_documents()
             for d in documents:
-                print(f"{d.id:>5}  {d.chunk_count:>5} chunks  {d.added_at}  {d.source}")
+                size = format_size(d.size_bytes)
+                print(f"{d.id:>5}  {d.chunk_count:>5} chunks  {size:>12}  {d.source}")
             if not documents:
                 print("No documents indexed.")
             return 0

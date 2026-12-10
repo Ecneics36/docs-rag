@@ -63,6 +63,24 @@ curl -s http://127.0.0.1:8000/ask -H 'content-type: application/json' \
 With `"stream": true`, `/ask` returns newline-delimited JSON: a `sources` event, then
 `token` events, then `done`.
 
+## Questions about the files themselves
+
+Besides what your documents say, you can ask about the files: "which is the largest
+file?", "how many PDFs do I have?", "what's in the Taxes folder?", "what are my newest
+documents?". Two things make that work:
+
+- Every question carries a short overview of the library (file counts by type, total
+  size, the largest and most recently modified files).
+- The chat model is first asked, as structured output, whether the question is about
+  the files and which lookup answers it (filter by type, name or folder; sort by size,
+  modified date, pages or name). The lookup runs in code, so counts and sizes are
+  exact; the model only words the answer. This adds one short model call per question.
+
+File size and modified date are recorded at ingest. Documents indexed before this
+existed show "size unknown" until you run `docs-rag ingest` on the same folder again;
+that only records the facts and does not re-index unchanged files. Uploads and URLs
+have a size but no modified date. Page counts are for PDFs.
+
 ## Choosing a chat model
 
 `models.toml` lists the chat models you can switch between: in the web UI's Model
@@ -108,6 +126,7 @@ most likely to change:
 `store.py` keeps text and unit-normalised vectors in SQLite and searches by exact
 cosine similarity → `service.py` puts the top chunks into a prompt that tells the model
 to answer only from them and cite `[n]` → `models.py` sends it to the chosen chat model.
+`files.py` adds the facts about the files themselves.
 
 ## Limits
 
