@@ -1,10 +1,20 @@
 # docs-rag
 
+[![CI](https://github.com/Ecneics36/docs-rag/actions/workflows/ci.yml/badge.svg)](https://github.com/Ecneics36/docs-rag/actions/workflows/ci.yml)
+
 Ask questions about your own documents. A FastAPI service that indexes PDF, Word,
 Markdown, text and HTML files and answers from them with citations. By default
 everything runs on your machine through [Ollama](https://ollama.com) and no document
 text leaves it. You can switch between chat models per question (see
 [Choosing a chat model](#choosing-a-chat-model)).
+
+<img src="docs/live-view.png" width="520"
+     alt="The web page while a question is answered: four timed steps, then a map of the library with one dot per passage colored by folder, the question placed on it and lines to the passages given to the model">
+
+The page shows each answer being made: the steps with their timings, and a map of the
+library where the question lands next to the passages it matched (here on a small
+sample library). See [Watching an answer being made](#watching-an-answer-being-made)
+and [How it works](#how-it-works).
 
 ## Setup
 
@@ -154,8 +164,39 @@ most likely to change:
 `store.py` keeps text and unit-normalised vectors in SQLite and searches by exact
 cosine similarity → `service.py` puts the top chunks into a prompt that tells the model
 to answer only from them and cite `[n]` → `models.py` sends it to the chosen chat model.
-`files.py` adds the facts about the files themselves. `/ask` streams each of these stages as it
-happens, which is what the web page draws.
+`files.py` adds the facts about the files themselves. `/ask` streams each of these
+stages as it happens, which is what the web page draws.
+
+The decisions behind that, and what each one costs:
+
+- **One SQLite file, no vector database.** Vectors are stored as rows and loaded into
+  one in-memory matrix, so a search is a single matrix product and is exact. The
+  matrix is rebuilt only when SQLite's `PRAGMA data_version` says another process
+  changed the file, which is how the server notices an ingest run from the terminal.
+  The cost is memory and a linear scan; see [Limits](#limits).
+- **Exact numbers come from code, not the model.** For questions about the files, the
+  model only chooses a lookup, returned as structured output against a JSON schema
+  and never parsed out of prose. The lookup runs in Python, so a count or a size is
+  never something the model guessed. The cost is one extra short model call.
+- **One event stream drives everything.** `RagService.ask_events` is a generator of
+  typed events (steps, sources, reasoning, tokens, stats). The streaming endpoint
+  serialises it, the non-streaming endpoint and the CLI fold it into one answer, so
+  there is a single code path to test.
+- **The map is honest about what it is.** It is the two principal components of the
+  stored embeddings, computed with numpy and cached alongside the matrix; the
+  question is projected with the same transform. It shows neighbourhoods only, and
+  the page says so. Ranking never uses the 2D positions.
+- **Model backends sit behind a small protocol** (`ChatBackend`: structured output,
+  streamed events, whether the model can reason), with Ollama and OpenAI-compatible
+  implementations. Whether a model is hosted is derived from its configuration, so
+  the warning that excerpts leave the machine cannot be forgotten for a new entry.
+- **Re-ingesting is cheap.** Files are fingerprinted, unchanged ones are skipped, and
+  the index refuses to mix vectors from two embedding models.
+- **No front-end build.** The page is one static HTML file with no dependencies. All
+  model and document text is inserted with `textContent`, never as HTML. The folder
+  colors were checked for colorblind separation in both themes.
+- **Tests run without a model.** The 100 tests use fake embedding and chat backends
+  and an in-process HTTP transport, so CI needs no Ollama and finishes in seconds.
 
 ## Limits
 
@@ -163,7 +204,14 @@ happens, which is what the web page draws.
 - The API has no authentication and binds to `127.0.0.1`. Do not expose it on a
   network as it is: `/documents/url` makes the server fetch any URL it is given.
 - Search is a brute-force scan held in memory, which suits a personal collection
-  (hundreds of thousands of chunks), not millions.
+  (hundreds of thousands of chunks), not millions. Past that it needs an approximate
+  index.
+- Retrieval is embedding similarity only: no keyword search and no reranking, so an
+  exact phrase or an ID can be missed where a hybrid search would find it.
+- Chunks are sized in characters and split on paragraphs. Tables and other layout in
+  PDFs are flattened to text.
+- There is no evaluation set. Answer quality has been checked by hand, not measured.
+- It is built for one person on one machine: no accounts, no per-user libraries.
 - Uploads are identified by file name, folder ingests by absolute path.
 
 ## Development
@@ -174,3 +222,7 @@ happens, which is what the web page draws.
 ```
 
 Tests use a fake model backend and do not need Ollama.
+
+## License
+
+[MIT](LICENSE)

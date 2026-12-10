@@ -7,6 +7,8 @@ name = "docs-rag"
 version = "0.1.0"
 description = "Ask questions about your own documents. FastAPI + Ollama, fully local."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115",
