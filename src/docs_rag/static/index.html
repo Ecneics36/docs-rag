@@ -293,8 +293,17 @@ $("files").addEventListener("change", async (event) => {
   refresh();
 });
 
-refresh();
-loadModels();
+if (location.protocol === "file:") {
+  // Opened as a file, the page has no server to talk to.
+  $("status").textContent =
+    "This page was opened as a file, so it cannot reach the app. Start it with " +
+    '"docs-rag serve" and open http://127.0.0.1:8000 instead.';
+  $("status").classList.add("bad");
+  for (const id of ["question", "send", "model", "files"]) $(id).disabled = true;
+} else {
+  refresh();
+  loadModels();
+}
 </script>
 </body>
 </html>
